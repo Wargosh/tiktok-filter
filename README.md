@@ -101,23 +101,11 @@ Si un puesto no se pudo leer, queda con el username vacío y se guarda una captu
 
 ### 4.4 Modo HTTP (sin celular) — `extraer_http.bat`
 
-Además del modo con celular existe un modo que pide el ranking de la liga **directamente a TikTok por internet**, sin tocar el celular. Es mucho más rápido: unos 2 segundos por ranking de 99 usuarios, en vez de 10-15 minutos.
+Además del modo con celular existe un modo que pide el ranking de la liga **directamente a TikTok por internet**, sin tocar el celular, y junta varios **grupos** de cada liga. Doble clic en `extraer_http.bat` y escribir las ligas igual que en `extraer.bat` (por ejemplo `C1,C2,C3`), o desde consola `python main.py http --liga C1,C2,C3`. Necesita la sesión de TikTok (`sessionid`), que se pide una sola vez.
 
-**Uso:** doble clic en `extraer_http.bat` y escribir las ligas igual que en `extraer.bat` (por ejemplo `C1,C2,C3`). Desde consola: `python main.py http --liga C1,C2,C3`.
+El modo con celular (`extraer.bat`) **sigue funcionando igual**.
 
-**La sesión (solo la primera vez o cuando caduca):** este modo necesita la cookie `sessionid` de tu cuenta de TikTok. Si falta o caducó, el programa te la pide:
-1. En Chrome abre https://www.tiktok.com con tu cuenta iniciada.
-2. F12 > pestaña **Application** > a la izquierda **Cookies** > `https://www.tiktok.com`.
-3. Copia el **Value** de la fila `sessionid` y pégalo en la ventana. Al pegar no se ve nada: es normal.
-
-Se guarda solo en esta PC, en `sesion.txt` (ignorado por git, no se sube ni va en el portable). También se puede pasar con la variable de entorno `TIKTOK_SESSIONID`. **No compartas ese valor**: es el acceso a tu cuenta.
-
-**Grupos:** cada liga está partida en **grupos de unos 100 creadores**, y un LIVE solo muestra el grupo de su anfitrión. Por eso el modo HTTP:
-- parte de creadores conocidos (`output/http/conocidos.json` más los txt/tsv que ya haya en `output/`);
-- mira cuáles están en LIVE (consulta pública), pide el ranking de liga de ese LIVE y anota sus 99 usuarios con su liga, así cada corrida conoce a más gente;
-- junta todos los grupos distintos que encuentre de cada liga (hasta `http_max_grupos_por_liga`) en **un solo** `output/ranking_<LIGA>_<fecha>_http.xlsx` y `.txt`. El Excel tiene las columnas de siempre más **Grupo** (número y primer usuario del grupo); el txt trae un username por línea, sin repetir.
-
-Si una liga no aparece (no hay conocidos de esa liga en LIVE en ese momento), el resumen lo dice: prueba más tarde o usa el modo con celular (`extraer.bat`), que **sigue funcionando igual**.
+Guía completa (sesión, grupos, conocidos, resultados, configuración y problemas): **[docs/MODO_HTTP.md](docs/MODO_HTTP.md)**.
 
 ## 5. Cómo funciona por dentro
 

@@ -1,0 +1,203 @@
+# Modo HTTP: sacar ligas por internet, sin celular
+
+## Parte 1 — Para quien lo usa
+
+### 1. Qué es
+
+El **modo HTTP** pide el ranking de una liga **directamente a TikTok por internet**, sin tocar el celular.
+Es mucho más rápido: un ranking de 99 usuarios tarda unos 2 segundos, cuando con el celular son 10-15 minutos.
+Además puede encontrar **varios grupos** de la misma liga en una sola corrida (ver §4).
+
+| | Modo celular (`extraer.bat`) | Modo HTTP (`extraer_http.bat`) |
+|---|---|---|
+| Necesita | Celular Android conectado por USB | Internet y la sesión de TikTok de tu cuenta |
+| Velocidad | 10-15 minutos por liga | ~2 minutos para varias ligas (prueba del 8-dic-2026: C1, C2, C3 en 112 s) |
+| Grupos de la liga | El grupo que se ve en el LIVE abierto | Varios grupos por liga (hasta un tope configurable) |
+| Estado | Sigue funcionando igual que siempre | Nuevo |
+
+Los dos modos se mantienen. Si el modo HTTP no encuentra una liga, o si la sesión de TikTok no sirve,
+el modo celular sigue siendo la alternativa.
+
+### 2. Cómo se usa
+
+1. Doble clic en **`extraer_http.bat`**.
+2. Escribe la liga o las ligas. **Sepáralas solo por comas, sin espacios.**
+   - Una liga: `C1`
+   - Varias: `C1,C2,C3`
+   - Si escribes minúsculas, espacios u otros separadores, no pasa nada: se corrige solo (`c2; c1 d1` → `C2,C1,D1`).
+     Ligas válidas: **A1-A3, B1-B5, C1-C5, D1-D5**. Lo que no sea una liga válida se vuelve a pedir.
+3. Si es la primera vez (o la sesión caducó), te pide tu **sesión de TikTok** (ver §3).
+4. Espera. La ventana va mostrando qué LIVE encontró y qué liga y grupo sacó.
+5. Al final aparece el **Resumen** con los grupos y usuarios de cada liga, y se abre la carpeta `output`.
+
+Desde una consola también se puede lanzar con:
+
+```powershell
+python main.py http --liga C1,C2,C3
+```
+
+Si lanzas ese comando sin `--liga` y sin ligas, solo te dice cómo usarlo (en `extraer_http.bat` sí se pregunta la liga).
+
+### 3. La sesión de TikTok (`sessionid`)
+
+El ranking de ligas solo se entrega a quien tiene la sesión iniciada. Por eso el modo HTTP necesita la
+cookie **`sessionid`** de tu cuenta de TikTok.
+
+**Cómo conseguirla:**
+1. En Chrome abre https://www.tiktok.com con tu cuenta iniciada.
+2. Presiona **F12** y ve a la pestaña **Application** (Aplicación).
+3. A la izquierda: **Cookies** → `https://www.tiktok.com`.
+4. Busca la fila **`sessionid`** y copia lo que dice en **Value** (Valor).
+5. Pégalo en la ventana cuando te lo pida. **Al pegar no se ve nada**: es normal, así nadie lo ve en pantalla.
+   El programa acepta solo el valor o pegado como `sessionid=xxxx;`.
+
+**Dónde se guarda:** en **`sesion.txt`**, en la carpeta del proyecto de esa PC.
+- `sesion.txt` está en `.gitignore`: no se sube a GitHub ni se incluye en el paquete portable.
+- También se puede usar la variable de entorno `TIKTOK_SESSIONID`, que tiene prioridad sobre `sesion.txt`.
+- El programa nunca imprime la sesión.
+
+**Si caduca:** TikTok responde que el usuario no ha iniciado sesión. El programa avisa
+*"La sesión de TikTok caducó o no es válida. Hay que pegarla de nuevo."*, borra `sesion.txt`
+y te pide la sesión otra vez (hasta 3 intentos). Si se lanzó sin consola interactiva, se detiene.
+
+**Cuidado con tu cuenta:**
+- **No compartas `sesion.txt`** ni el valor de `sessionid` con nadie: es el acceso a tu cuenta.
+- Si cierras sesión en TikTok, cambias la contraseña o TikTok invalida la sesión, deja de servir y hay que copiarla otra vez.
+- Mantén el volumen bajo: los topes y pausas por defecto (§7) existen para no hacer muchas peticiones seguidas. No los subas sin necesidad.
+
+### 4. Los grupos de una liga
+
+Cada liga (por ejemplo C2) está **partida en grupos de unos 100 creadores**.
+**Cada LIVE muestra solo el grupo de su anfitrión.** Por eso dos personas que ven "Liga C2" desde LIVE distintos
+pueden ver listas totalmente diferentes.
+
+Además, cada ranking devuelve **solo los 99 primeros** de ese grupo.
+
+**Ejemplo real del 8-dic-2026 (liga C2):**
+- El celular sacó C2 a las 21:32 (hora de Ecuador), encabezado por **@alfams2** (93 filas).
+- El HTTP sacó C2 a las 21:22, encabezado por **@quiubopos** (99 filas).
+- Entre esos dos archivos: **0 usuarios en común**. Eran **dos grupos distintos** de la misma liga C2.
+- Ese mismo día, en **C3**, el celular (21:19, 51 filas) y el HTTP (21:18) coincidieron por completo
+  (51 de 51, mismo primero @abby_prinss): ahí los dos modos dieron con el mismo grupo.
+- En la corrida HTTP de las 22:12 salieron los 2 grupos de C2: el de @quiubopos (0 en común con el celular)
+  y el de @alfams2.
+
+Conclusión: para tener **más usuarios de cada liga** hay que juntar varios grupos. Eso es lo que hace el modo HTTP.
+
+### 5. Creadores conocidos (semillas) y cómo busca
+
+El modo HTTP no puede "navegar" por LIVEs como el celular. En su lugar usa una lista de **creadores conocidos**:
+
+1. **`output/http/conocidos.json`**: guarda, por liga, los usuarios que han aparecido en rankings.
+2. Los archivos viejos `output/ranking_*.txt` y `output/respaldo/parcial_*.tsv` (también se leen; `conocidos.json` manda si hay diferencia).
+
+En cada corrida:
+1. Elige al azar creadores conocidos de las ligas que faltan y mira **cuáles están en LIVE** (consulta pública, sin sesión).
+2. Si no encuentra a nadie de esas ligas en LIVE y todavía no tiene ningún grupo de alguna liga pedida,
+   prueba también con conocidos de otras ligas, por si se movieron de liga.
+3. A cada LIVE encontrado le pide el **ranking de liga** (con la sesión). Ese ranking dice de qué liga es y trae 99 usuarios.
+4. **Todos** los usuarios de cada ranking, de la liga que sea, se agregan a `conocidos.json`. Así la lista **crece**
+   en cada corrida y la próxima vez encuentra LIVE más rápido.
+5. Si el ranking es de una liga pedida y es un **grupo nuevo** (comparte menos de la mitad de sus usuarios con los grupos
+   que ya tenía), se guarda como grupo nuevo. Si es repetido, se avisa: *"C1: es un grupo que ya tenia"*.
+6. Termina cuando junta `http_max_grupos_por_liga` grupos de cada liga pedida, cuando llega a un tope de peticiones,
+   o cuando ya no quedan conocidos por probar.
+
+### 6. Resultados
+
+En **`output/`**:
+- **`ranking_<LIGA>_<AAAA-MM-DD_HHMM>_http.xlsx`** con las columnas:
+  **Liga, Puesto, Nombre visible, Username, Puntos, Grupo**.
+  - **Grupo** tiene el número de grupo y su primer usuario, por ejemplo `1 (@quiubopos)`, `2 (@alfams2)`.
+  - El **Puesto** es el puesto dentro de su grupo (empieza en 1 en cada grupo).
+  - **Puntos** es el texto que muestra TikTok (por ejemplo `115.1K`).
+- **`ranking_<LIGA>_<AAAA-MM-DD_HHMM>_http.txt`** con un username por línea, sin `@`, sin repetir, grupo por grupo.
+
+Y en **`output/http/conocidos.json`** la lista de conocidos actualizada.
+
+**Log:** cada corrida guarda todo lo que muestra en consola en **`logs/<fecha_hora>_http_liga_<ligas>.log`**.
+La sesión no se escribe en el log.
+
+Ejemplo de resumen final:
+```
+===== Resumen =====
+C1: 1 grupo(s), 99 usuarios
+C2: 2 grupo(s), 198 usuarios
+C3: 2 grupo(s), 198 usuarios
+Tambien vi (guardado en output/http/conocidos.json para la proxima): A3 (1 grupo), B2 (1 grupo), B3 (1 grupo)
+```
+(Prueba real del 8-dic-2026 a las 22:10. Usó 12 rankings y 44 consultas públicas.)
+
+### 7. Configuración (`config.json`)
+
+Si una clave no está en `config.json`, se usa este valor por defecto:
+
+| Clave | Por defecto | Qué hace |
+|---|---|---|
+| `http_max_ranklist` | `25` | Máximo de rankings de liga pedidos (con sesión) por corrida |
+| `http_max_lookups` | `200` | Máximo de consultas públicas "¿está en LIVE?" por corrida |
+| `http_max_grupos_por_liga` | `5` | Cuántos grupos distintos juntar de cada liga pedida |
+| `http_delay_lookup_sec` | `1.0` | Pausa entre consultas públicas, con variación de ±50 % |
+| `http_delay_ranklist_sec` | `5.0` | Pausa entre rankings, con variación de ±40 % |
+
+Bajar los topes o subir las pausas hace el uso más discreto. Subirlos permite buscar más grupos, pero hace más peticiones.
+
+### 8. Problemas comunes
+
+| Qué pasa | Qué hacer |
+|---|---|
+| **"No encontre: C4"** en el resumen | No había ningún conocido de esa liga en LIVE en ese momento, o se alcanzó un tope. Prueba de nuevo más tarde (cuando haya más gente en LIVE) o usa el modo con celular `extraer.bat`. |
+| Muchos *"... es un grupo que ya tenia"* | Se encontraron LIVE de grupos que ya tenías. Es normal: pasa también cuando el anfitrión está en ese grupo pero fuera de los 99 primeros. Sube `http_max_ranklist` un poco si quieres seguir buscando. |
+| **"Llegue al tope de rankings / consultas de esta corrida"** | Se acabó el tope. Lo ya encontrado se guarda igual. Se puede subir `http_max_ranklist` / `http_max_lookups` en `config.json`. |
+| **"La sesión de TikTok caducó..."** (código `20003`) | Vuelve a copiar el `sessionid` como en §3. |
+| `TikTok respondio 10011 Request params error` | TikTok rechazó los parámetros de la petición. Probablemente TikTok cambió algo (ver §10). Avisa y usa el modo celular mientras tanto. |
+| `[X] No hay Python` | Ejecuta primero `instalar.bat`. |
+| Sin internet | El modo HTTP no puede funcionar sin internet. |
+
+---
+
+## Parte 2 — Técnico
+
+### 9. Archivos
+
+| Archivo | Qué hace |
+|---|---|
+| `sam/http_liga.py` | Todo el modo HTTP: sesión, consultas, lectura del ranking, conocidos, grupos y guardado |
+| `main.py` (`_http`) | Comando `python main.py http --liga ...`: valida ligas, gestiona la sesión (la pide si falta o caducó), llama a `extract` y escribe el resumen |
+| `extraer_http.bat` | Lanzador de doble clic: detecta Python (`.venv` o `python\` portable), pregunta y valida ligas con `python -m sam.ligas`, abre `output` al final |
+| `config.example.json` | Claves `http_*` con sus valores por defecto |
+
+El modo celular (`extraer.bat`, `main.py run`, `sam/ranking.py`) no cambia.
+
+### 10. Endpoints usados
+
+1. **¿Está en LIVE?** (público, sin sesión)
+   `GET https://www.tiktok.com/api-live/user/room/?aid=1988&app_name=tiktok_web&device_platform=web_pc&sourceType=54&uniqueId=<usuario>`
+   - `data.user.status == 2` significa en LIVE. De ahí salen `data.user.roomId` y `data.user.id` (id del anfitrión).
+
+2. **Ranking de liga** (necesita la sesión: cookie `sessionid=<valor>`)
+   `GET https://webcast.tiktok.com/webcast/ranklist/list/v2/?...` con `room_id`, `anchor_id`, **`rank_type=16`**
+   y un conjunto de parámetros web "completos" (`version_code=180800`, `live_id=12`, `identity=audience`, `region=EC`,
+   zona horaria, pantalla, etc., ver `FULL` en `sam/http_liga.py`).
+   - Sin esos parámetros responde `status_code 10011 "Request params error"`.
+   - Sin sesión responde `status_code 20003 "User doesn't login"`.
+   - `rank_type=13` respondió `10002 "Rank League PushIM Error"`: no sirve para la liga.
+   - **No hizo falta firmar** la petición (X-Bogus, X-Gnarly, msToken) en las pruebas del 8-dic-2026.
+
+3. **Lectura de la respuesta**
+   - Ranking: `data.rank_view.ranks[]`, cada fila con:
+     - `rank` → Puesto
+     - `rank_user.display_id` → Username
+     - `rank_user.nickname` → Nombre visible
+     - `score_description` (o `score`) → Puntos
+     - `room_id_str` distinto de `0` si ese usuario está en LIVE (se lee, pero hoy no se usa para elegir a quién consultar).
+   - Liga del grupo: se busca en `data.rank_view.owner_rank` un texto como `A1`/`C5` en **`tip_text`** y,
+     si no aparece, en `string_value`. Si no se encuentra una liga válida (A1-D5), ese ranking se descarta.
+
+4. **Grupos**
+   - Dos rankings son del mismo grupo si comparten al menos el 50 % de los usuarios del más chico (`_same_group`).
+   - No se puede pedir una liga o un grupo concreto por parámetro: se pide el ranking del LIVE y sale el grupo del anfitrión.
+     En la prueba, pasar `class_type` no cambió el resultado.
+
+**Puede dejar de funcionar** si TikTok cambia la web, los parámetros o exige firma. En ese caso el modo celular
+(`extraer.bat`) sigue disponible.
