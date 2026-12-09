@@ -5,5 +5,10 @@
   "back_delay_sec": 0.15,
   "scroll_delay_sec": 0.55,
   "max_lives_search": 80,
-  "max_wait_outside_sec": 900
+  "max_wait_outside_sec": 900,
+  "http_max_ranklist": 25,
+  "http_max_lookups": 200,
+  "http_max_grupos_por_liga": 5,
+  "http_delay_lookup_sec": 1.0,
+  "http_delay_ranklist_sec": 5.0
 }

@@ -8,6 +8,10 @@ Uso:
                             Recorre el ranking (N puestos, por defecto 100) y guarda Excel + txt
                             en output/. Con --liga busca un LIVE de esa liga si el abierto es de otra.
 
+  python main.py http --liga C1,C2,C3
+                            Modo HTTP (sin celular): pide el ranking de liga a TikTok por internet
+                            con tu sesion y junta varios grupos de cada liga. Ver sam/http_liga.py.
+
 Todos los toques pasan por sam/guard.py: si TikTok no esta al frente (llamada, otra app,
 notificacion encima) el script espera y vuelve a TikTok antes de seguir.
 """
@@ -135,6 +139,60 @@ from sam.guard import SafeDevice, NotInTikTok
 from sam.config import load_config
 
 
+def _http(args):
+    """main.py http --liga C1,C2: modo HTTP, no usa el celular ni adb."""
+    import time
+    from sam import http_liga
+    from sam.ligas import normalize
+    text = args[args.index("--liga") + 1] if "--liga" in args and args.index("--liga") + 1 < len(args) else " ".join(args)
+    wanted, bad = normalize(text)
+    if bad:
+        print(f"Ignoro ligas no validas: {', '.join(bad)} (validas: A1-A3, B1-B5, C1-C5, D1-D5)")
+    if not wanted:
+        print("Indica las ligas, por ejemplo:  python main.py http --liga C1,C2,C3")
+        return
+    interactive = os.environ.get("TIKTOK_FILTER_CONSOLE") == "1" or sys.stdin.isatty()
+    cfg = load_config()
+    t0 = time.time()
+    print(f"Inicio: {datetime.now():%Y-%m-%d %H:%M:%S}  modo HTTP  ligas: {','.join(wanted)}")
+    groups = None
+    for _ in range(3):
+        session = http_liga.load_session()
+        if not session and interactive:
+            session = http_liga.ask_session()
+        if not session:
+            print("Sin la sesion de TikTok no se puede usar el modo HTTP.")
+            return
+        try:
+            groups, client = http_liga.extract(wanted, cfg, session)
+            break
+        except http_liga.SessionExpired:
+            print("\nLa sesion de TikTok caduco o no es valida. Hay que pegarla de nuevo.")
+            http_liga.forget_session()
+            os.environ.pop("TIKTOK_SESSIONID", None)
+            if not interactive:
+                return
+    if groups is None:
+        return
+    stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
+    print("\n===== Resumen =====")
+    missing = []
+    for lg in wanted:
+        if groups.get(lg):
+            _, n = http_liga.save_league(lg, groups[lg], stamp)
+            print(f"{lg}: {len(groups[lg])} grupo(s), {n} usuarios")
+        else:
+            missing.append(lg)
+    others = {lg: len(g) for lg, g in groups.items() if lg not in wanted}
+    if others:
+        print("Tambien vi (guardado en output/http/conocidos.json para la proxima): "
+              + ", ".join(f"{lg} ({n} grupo{'s' if n > 1 else ''})" for lg, n in sorted(others.items())))
+    if missing:
+        print(f"No encontre: {', '.join(missing)}. Prueba de nuevo mas tarde (cuando haya mas gente en LIVE)")
+        print("o usa el modo con celular: extraer.bat")
+    print(f"Fin: {datetime.now():%H:%M:%S}  ({time.time() - t0:.0f} s)")
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
     try:
@@ -167,6 +225,11 @@ def main():
                 for r in rows:
                     respaldo.append(lg, r)
             print(f"{lg}: {len(rows)} usuarios rescatados de {path.name}")
+        return
+    if cmd == "http":
+        _no_quickedit()
+        _setup_log("http_" + "_".join(a.lstrip("-") for a in sys.argv[2:]))
+        _http(sys.argv[2:])
         return
     cfg = load_config()
     d = device.connect(cfg.get("device_serial"))
@@ -221,7 +284,10 @@ def main():
                 break
             export.save(results, lg or "liga")
             from sam import respaldo
-            respaldo.close(lg)
+            if len(results) >= cfg["target_count"]:
+                respaldo.close(lg)
+            else:
+                print(f"{lg} quedo incompleta ({len(results)}/{cfg['target_count']}): el respaldo sigue abierto para retomarla.")
             missing = sum(1 for r in results if not r["username"])
             print(f"Listo {lg or ''}: {len(results)} filas, {missing} sin username.  {datetime.now():%H:%M:%S}")
             done.append(lg)

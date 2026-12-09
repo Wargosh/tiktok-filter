@@ -9,3 +9,4 @@ config.json
 tools/
 dist/
 python/
+sesion.txt

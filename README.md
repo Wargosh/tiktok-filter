@@ -99,6 +99,26 @@ En `output/`:
 
 Si un puesto no se pudo leer, queda con el username vacío y se guarda una captura `dumps/sin_username_<puesto>.*`.
 
+### 4.4 Modo HTTP (sin celular) — `extraer_http.bat`
+
+Además del modo con celular existe un modo que pide el ranking de la liga **directamente a TikTok por internet**, sin tocar el celular. Es mucho más rápido: unos 2 segundos por ranking de 99 usuarios, en vez de 10-15 minutos.
+
+**Uso:** doble clic en `extraer_http.bat` y escribir las ligas igual que en `extraer.bat` (por ejemplo `C1,C2,C3`). Desde consola: `python main.py http --liga C1,C2,C3`.
+
+**La sesión (solo la primera vez o cuando caduca):** este modo necesita la cookie `sessionid` de tu cuenta de TikTok. Si falta o caducó, el programa te la pide:
+1. En Chrome abre https://www.tiktok.com con tu cuenta iniciada.
+2. F12 > pestaña **Application** > a la izquierda **Cookies** > `https://www.tiktok.com`.
+3. Copia el **Value** de la fila `sessionid` y pégalo en la ventana. Al pegar no se ve nada: es normal.
+
+Se guarda solo en esta PC, en `sesion.txt` (ignorado por git, no se sube ni va en el portable). También se puede pasar con la variable de entorno `TIKTOK_SESSIONID`. **No compartas ese valor**: es el acceso a tu cuenta.
+
+**Grupos:** cada liga está partida en **grupos de unos 100 creadores**, y un LIVE solo muestra el grupo de su anfitrión. Por eso el modo HTTP:
+- parte de creadores conocidos (`output/http/conocidos.json` más los txt/tsv que ya haya en `output/`);
+- mira cuáles están en LIVE (consulta pública), pide el ranking de liga de ese LIVE y anota sus 99 usuarios con su liga, así cada corrida conoce a más gente;
+- junta todos los grupos distintos que encuentre de cada liga (hasta `http_max_grupos_por_liga`) en **un solo** `output/ranking_<LIGA>_<fecha>_http.xlsx` y `.txt`. El Excel tiene las columnas de siempre más **Grupo** (número y primer usuario del grupo); el txt trae un username por línea, sin repetir.
+
+Si una liga no aparece (no hay conocidos de esa liga en LIVE en ese momento), el resumen lo dice: prueba más tarde o usa el modo con celular (`extraer.bat`), que **sigue funcionando igual**.
+
 ## 5. Cómo funciona por dentro
 
 ```
@@ -146,6 +166,11 @@ Por eso el script solo usa ids estables y textos:
 | `scroll_delay_sec` | `0.55` | Espera después de cada scroll |
 | `max_lives_search` | `80` | LIVEs que prueba al buscar una liga |
 | `max_wait_outside_sec` | `900` | Cuánto espera (s) a que TikTok vuelva al frente antes de rendirse y guardar lo extraído |
+| `http_max_ranklist` | `25` | Modo HTTP: máximo de rankings pedidos (con sesión) por corrida |
+| `http_max_lookups` | `200` | Modo HTTP: máximo de consultas públicas "¿está en LIVE?" por corrida |
+| `http_max_grupos_por_liga` | `5` | Modo HTTP: cuántos grupos distintos juntar de cada liga |
+| `http_delay_lookup_sec` | `1.0` | Modo HTTP: pausa entre consultas públicas (varía ±50 %) |
+| `http_delay_ranklist_sec` | `5.0` | Modo HTTP: pausa entre rankings (varía ±40 %) |
 
 ### Protección contra llamadas y notificaciones (`sam/guard.py`)
 Todos los toques, swipes y "atrás" pasan por `SafeDevice`. Si TikTok acaba de comprobarse, el "atrás" de la misma fila no repite la consulta, y el chequeo de notificaciones se reutiliza unos segundos. Antes de actuar:
@@ -177,4 +202,4 @@ Una corrida de 100 tarda unos 8 minutos. Para que sea menos notorio, se recomien
 - [ ] Probar la protección `guard.py` con una llamada / notificación real
 - [ ] Programar la ejecución cada 3-4 horas (Programador de tareas de Windows)
 - [ ] Guardar un historial (cada corrida en una hoja nueva o en una base de datos) y quitar duplicados entre corridas
-- [ ] Lista de creadores de referencia por liga, para encontrar más rápido un LIVE de una liga específica
+- [x] Lista de creadores de referencia por liga (`output/http/conocidos.json`, modo HTTP)

@@ -1,4 +1,4 @@
-﻿# Arma un paquete OFFLINE de tiktok-filter: trae Python portable, librerias y ADB.
+# Arma un paquete OFFLINE de tiktok-filter: trae Python portable, librerias y ADB.
 # Ejecutar en esta PC (con internet la primera vez):  powershell -ExecutionPolicy Bypass -File empaquetar.ps1
 # Resultado: dist\tiktok-filter-portable\  y  dist\tiktok-filter-portable.zip
 $ErrorActionPreference = "Stop"
@@ -11,7 +11,7 @@ if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 New-Item -ItemType Directory -Force $out | Out-Null
 
 # 1) Codigo del proyecto
-foreach ($f in "main.py","seguir.ps1","extraer.bat","instalar.bat","config.example.json","requirements.txt","README.md") {
+foreach ($f in "main.py","seguir.ps1","extraer.bat","extraer_http.bat","instalar.bat","config.example.json","requirements.txt","README.md") {
   Copy-Item (Join-Path $root $f) $out
 }
 Copy-Item (Join-Path $root "sam") $out -Recurse
@@ -54,7 +54,7 @@ if ($adb) {
 }
 
 # 5) Prueba rapida del Python portable
-& (Join-Path $py "python.exe") -c "import uiautomator2, openpyxl, sam.ranking; print('Python portable OK')"
+& (Join-Path $py "python.exe") -c "import uiautomator2, openpyxl, sam.ranking, sam.http_liga; print('Python portable OK')"
 if ($LASTEXITCODE -ne 0) { throw "El Python portable no pudo importar las librerias" }
 
 # 6) Zip
