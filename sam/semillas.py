@@ -1,12 +1,12 @@
 """Semillas de creadores por liga: lo que ve el modo telefono alimenta el modo HTTP.
 
-Durante la busqueda de liga el celular pasa por LIVEs de otras ligas. Cada vez que
-se reconoce una liga y se obtiene el @ del anfitrion, se guarda aqui para que el
-modo HTTP pueda arrancar (o acelerar) sin depender solo de corridas HTTP previas.
+Durante la busqueda de liga el celular pasa por LIVEs de otras ligas. Se guarda lo
+que ya esta en pantalla, sin toques ni esperas extra.
 
-Archivos (ambos bajo output/http/, ignorados por git junto con output/):
-- observados.jsonl  historial append-only: username, liga, momento, fuente
-- conocidos.json    mapa {liga: [usuarios]} que usa el modo HTTP (se actualiza al observar)
+Archivos (bajo output/http/, ignorados por git junto con output/):
+- observados.jsonl  historial: liga, momento, fuente; username solo si el @ ya era visible;
+                    visible es el nombre de pantalla y no se usa como @
+- conocidos.json    mapa {liga: [usuarios]} del modo HTTP; solo se actualiza si hay @ real
 """
 import json
 from datetime import datetime
@@ -22,19 +22,27 @@ def _now():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def observe(username, liga, fuente="telefono", visible=""):
-    """Registra un anfitrion visto en una liga. Devuelve True si se guardo."""
+def observe(liga, username="", visible="", fuente="telefono"):
+    """Registra una observacion. Devuelve True si se guardo.
+
+    username: @ real, solo si ya era visible. Si falta, se guarda el nombre visible
+    como dato aparte y conocidos.json no se toca.
+    """
     u = (username or "").strip().lstrip("@")
+    vis = str(visible or "").strip()
     lg = (liga or "").strip().upper()
-    if not u or lg not in VALID:
+    if lg not in VALID or (not u and not vis):
         return False
     HTTP_DIR.mkdir(parents=True, exist_ok=True)
-    row = {"username": u, "liga": lg, "visto": _now(), "fuente": fuente}
-    if visible:
-        row["visible"] = str(visible).strip()
+    row = {"liga": lg, "visto": _now(), "fuente": fuente}
+    if u:
+        row["username"] = u
+    if vis:
+        row["visible"] = vis
     with open(OBSERVADOS, "a", encoding="utf-8") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    # Actualiza conocidos.json (el modo HTTP lo lee al arrancar).
+    if not u:
+        return True
     try:
         from . import http_liga
         known = http_liga.load_known()
@@ -47,7 +55,7 @@ def observe(username, liga, fuente="telefono", visible=""):
 
 
 def load_observados():
-    """{username: liga} desde el historial (la ultima observacion de cada usuario manda)."""
+    """{username: liga}. Solo filas con @ real; el nombre visible no cuenta como semilla."""
     known = {}
     if not OBSERVADOS.exists():
         return known

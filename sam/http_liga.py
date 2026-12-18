@@ -4,7 +4,8 @@ Como funciona:
 - Cada LIVE muestra el ranking de la liga de su anfitrion, pero cada liga esta partida en
   GRUPOS de ~100 creadores: un LIVE solo muestra el grupo de su anfitrion.
 - Semillas: output/http/conocidos.json, txt/tsv previos, y observados.jsonl del modo telefono.
-- Si no hay semillas, descubre salas por el feed LIVE (webcast/feed) con la sesion.
+- Si no hay semillas, intenta el feed LIVE (webcast/feed) con la sesion. Ese feed no esta
+  verificado en vivo en este cambio: si falla, sigue con semillas y conocidos.
 - Quien esta en LIVE: consulta publica por username, o room_id ya visto en un ranking
   anterior (encadena sin lookup). A cada sala se le pide el ranking de liga (sesion).
 - Cada ranking trae ~99 @ y se agregan a conocidos. Se juntan grupos por liga en Excel + txt.
@@ -346,9 +347,11 @@ def extract(wanted, cfg, session):
     """Busca grupos de las ligas pedidas. Devuelve ({liga: [grupo(filas)]}, client).
 
     Orden de fuentes (perfil bajo: pocas peticiones, con pausas):
-      1. Cola de salas ya vistas en vivo (room_id de rankings previos) -> ranking directo
-      2. Creadores conocidos (output/, observados del telefono, conocidos.json) -> lookup
-      3. Feed LIVE de TikTok (webcast/feed) si no hay semillas o se agotaron
+      1. Salas encadenadas cuyo anfitrion ya es conocido de una liga pedida
+      2. Creadores conocidos de las ligas pedidas -> lookup
+      3. Solo despues: salas encadenadas de liga desconocida u otra liga, de una en una
+      4. Feed LIVE de TikTok (webcast/feed) si no hay semillas o se agotaron
+         (webcast/feed no esta verificado en vivo en este cambio)
     """
     c = Client(session, cfg)
     max_g = int(c.cfg["http_max_grupos_por_liga"])
@@ -407,21 +410,49 @@ def extract(wanted, cfg, session):
             return rest, False
         return [], False
 
-    def drain_live_queue():
-        """Consume salas ya conocidas en vivo (sin lookup publico)."""
+    def _room_known_liga(item):
+        u = (item.get("username") or "").lstrip("@")
+        return known.get(u)
+
+    def drain_live_queue(wanted_only):
+        """Pide ranking de salas ya vistas en vivo.
+
+        wanted_only=True: solo anfitriones ya conocidos de una liga pedida que aun falta.
+        wanted_only=False: como maximo UNA sala de liga desconocida u otra liga, para no
+        gastar el tope de rankings antes de volver a probar las ligas pedidas.
+        """
+        kept = []
         got = False
         while live_queue and any(need(lg) for lg in wanted):
             item = live_queue.pop(0)
             rid = item["room_id"]
             if rid in tried_rooms:
                 continue
+            lg = _room_known_liga(item)
+            is_wanted = lg in wanted and need(lg)
+            if wanted_only and not is_wanted:
+                kept.append(item)
+                continue
+            if not wanted_only and is_wanted:
+                kept.append(item)
+                continue
             if c.ranklists >= c.cfg["http_max_ranklist"]:
+                kept.append(item)
+                kept.extend(live_queue)
+                live_queue[:] = kept
                 raise CapReached("rankings")
             tried_rooms.add(rid)
             host = item.get("username") or "?"
             print(f"En LIVE (encadenado): @{host} room={rid} -> pido su ranking")
             if pull_board(rid, item["anchor_id"], host):
                 got = True
+            if not wanted_only:
+                kept.extend(live_queue)
+                live_queue[:] = kept
+                # Una sala por vuelta: aunque el ranking falle, se vuelve a mirar
+                # si ya hay conocidos de las ligas pedidas.
+                return True
+        live_queue[:] = kept + live_queue
         return got
 
     def try_known_lookups():
@@ -462,24 +493,32 @@ def extract(wanted, cfg, session):
                 live_queue.append(item)
         return True
 
+    def wanted_lookups_pending():
+        return any(need(lg) and any(known.get(u) == lg and u not in tried and u not in seen_users
+                                    for u in known)
+                   for lg in wanted)
+
     try:
         # Arranque en frio: sin conocidos, pedir feed antes del bucle de lookups.
         if not known:
             try_feed()
         while any(need(lg) for lg in wanted):
-            if drain_live_queue():
+            if drain_live_queue(wanted_only=True):
                 continue
             status, prio = try_known_lookups()
             if status == "found":
                 continue
-            if status == "empty" or status == "exhausted":
+            # Mientras queden conocidos de ligas pedidas sin probar, no gastar rankings
+            # en salas de otras ligas ni desconocidas.
+            if wanted_lookups_pending() and status == "miss":
+                continue
+            if drain_live_queue(wanted_only=False):
+                continue
+            if status == "empty" or status == "exhausted" or not prio:
                 if try_feed():
                     continue
                 break
-            # miss con prioridad: hay mas conocidos de ligas pedidas; seguir el bucle
             if prio:
-                continue
-            if try_feed():
                 continue
             break
     except CapReached as e:

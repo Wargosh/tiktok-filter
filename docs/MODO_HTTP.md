@@ -88,19 +88,22 @@ Conclusión: para tener **más usuarios de cada liga** hay que juntar varios gru
 
 El modo HTTP no navega la UI como el celular. Usa **semillas** y, si hace falta, el **feed LIVE**:
 
-1. **`output/http/conocidos.json`**: usuarios por liga vistos en rankings HTTP o guardados desde el teléfono.
-2. **`output/http/observados.jsonl`**: historial del modo teléfono (anfitrión + liga + momento) mientras busca otra liga.
+1. **`output/http/conocidos.json`**: usuarios por liga vistos en rankings HTTP, o cuyo `@` ya estaba visible en el teléfono.
+2. **`output/http/observados.jsonl`**: historial del modo teléfono mientras busca otra liga (liga + momento). Si en la cabecera del LIVE ya se veía el `@`, también va el username. Si solo se veía el nombre visible, se guarda ese nombre en el campo `visible` y **no** se usa como `@` ni como semilla HTTP.
 3. Archivos viejos `output/ranking_*.txt` y `output/respaldo/parcial_*.tsv` (`conocidos.json` manda si hay diferencia).
 
-En cada corrida (en este orden, con pausas entre peticiones):
-1. Si ya hay salas en vivo encadenadas (de un ranking anterior, campo `room_id`), pide su ranking **sin** consulta pública.
-2. Elige creadores conocidos de las ligas que faltan y mira **cuáles están en LIVE** (consulta pública).
-3. Si no hay semillas, o se agotaron, pide páginas del **feed LIVE** (`webcast/feed`, con sesión) y clasifica esas salas.
-4. Cada ranking dice la liga (`owner_rank`) y trae ~99 usuarios; todos pasan a `conocidos.json`.
-5. Un grupo nuevo de una liga pedida se guarda si comparte menos de la mitad de usuarios con los ya tenidos.
-6. Termina al juntar `http_max_grupos_por_liga` grupos por liga pedida, al llegar a un tope, o al no quedar fuentes.
+El teléfono **no toca** al anfitrión ni espera la tarjeta solo para guardar la semilla: lee el árbol que la búsqueda ya tiene. Si el `@` no está en pantalla, no se inventa.
 
-Así una máquina limpia (sin `output/`) puede arrancar igual: solo hace falta la sesión. Correr antes el modo teléfono ayuda porque deja semillas de otras ligas.
+En cada corrida (en este orden, con pausas entre peticiones):
+1. Si hay salas encadenadas cuyo anfitrión ya es conocido de una liga **pedida**, pide su ranking sin consulta pública.
+2. Elige creadores conocidos de las ligas que faltan y mira cuáles están en LIVE (consulta pública).
+3. Solo cuando ya no quedan conocidos de las ligas pedidas por probar, clasifica de una en una las salas encadenadas de liga desconocida u otra liga. Así el tope `http_max_ranklist` no se gasta antes en ligas que no pediste.
+4. Si no hay semillas, o se agotaron, pide páginas del **feed LIVE** (`webcast/feed`, con sesión). **Este endpoint no se pudo verificar en vivo** en el entorno donde se hizo el cambio (no había sesión real). Si TikTok no lo acepta, el modo sigue con semillas y conocidos.
+5. Cada ranking dice la liga (`owner_rank`) y trae ~99 usuarios; todos pasan a `conocidos.json`.
+6. Un grupo nuevo de una liga pedida se guarda si comparte menos de la mitad de usuarios con los ya tenidos.
+7. Termina al juntar `http_max_grupos_por_liga` grupos por liga pedida, al llegar a un tope, o al no quedar fuentes.
+
+En una máquina limpia el arranque depende del feed. Correr antes el modo teléfono ayuda solo si en algún LIVE el `@` del anfitrión ya era visible, o si luego se extrajo el ranking (esos `@` sí quedan en `output/`).
 
 ### 6. Resultados
 
@@ -136,7 +139,7 @@ Si una clave no está en `config.json`, se usa este valor por defecto:
 | `http_max_ranklist` | `25` | Máximo de rankings de liga pedidos (con sesión) por corrida |
 | `http_max_lookups` | `200` | Máximo de consultas públicas "¿está en LIVE?" por corrida |
 | `http_max_grupos_por_liga` | `5` | Cuántos grupos distintos juntar de cada liga pedida |
-| `http_max_feed` | `3` | Páginas del feed LIVE al arrancar sin semillas o al agotar conocidos |
+| `http_max_feed` | `3` | Páginas del feed LIVE al arrancar sin semillas o al agotar conocidos (feed no verificado en vivo) |
 | `http_delay_lookup_sec` | `0.8` | Pausa entre consultas públicas, con variación de ±50 % |
 | `http_delay_ranklist_sec` | `4.0` | Pausa entre rankings, con variación de ±40 % |
 | `http_delay_feed_sec` | `3.0` | Pausa entre páginas del feed, con variación de ±40 % |
@@ -177,10 +180,12 @@ El modo celular (`extraer.bat`, `main.py run`) sigue disponible; al buscar liga 
    `GET https://www.tiktok.com/api-live/user/room/?aid=1988&app_name=tiktok_web&device_platform=web_pc&sourceType=54&uniqueId=<usuario>`
    - `data.user.status == 2` significa en LIVE. De ahí salen `data.user.roomId` y `data.user.id` (id del anfitrión).
 
-2. **Feed LIVE** (necesita sesión; arranque sin semillas)
+2. **Feed LIVE** (necesita sesión; arranque sin semillas) — **no verificado en vivo**
    `GET https://webcast.tiktok.com/webcast/feed/?...` con `channel_id=86` y los parámetros web completos.
-   - De cada ítem se lee `id_str` (room), `owner.id_str` (anchor) y `owner.display_id` / `unique_id`.
+   - En el entorno de este cambio no había sesión real, así que no se comprobó que TikTok responda ni el formato exacto.
+   - El código intenta leer `id_str` (room), `owner.id_str` (anchor) y `owner.display_id` / `unique_id`.
    - Paginación suave con `max_time` del `extra` de la respuesta. Tope: `http_max_feed` páginas.
+   - Si el feed falla, la corrida sigue con semillas y conocidos; no se imprime la sesión.
 
 3. **Ranking de liga** (necesita la sesión: cookie `sessionid=<valor>`)
    `GET https://webcast.tiktok.com/webcast/ranklist/list/v2/?...` con `room_id`, `anchor_id`, **`rank_type=16`**

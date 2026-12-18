@@ -245,18 +245,53 @@ def _in_live_bound(d):
     return lambda: _in_live(d)
 
 
-def _record_seen_league(d, liga):
-    """Guarda anfitrion + liga como semilla del modo HTTP. No debe tumbar la busqueda."""
-    if not liga:
+# @ de TikTok: letras, numeros, punto y guion bajo. Solo cuenta si ya trae @ en pantalla.
+_AT_USER_RE = re.compile(r"^@([A-Za-z0-9._]{2,24})$")
+_AT_IN_TEXT_RE = re.compile(r"(?:^|[\s(])@([A-Za-z0-9._]{2,24})(?:$|[\s)])")
+
+
+def _host_visible_and_at(root):
+    """Lee del arbol ya cargado el nombre visible del anfitrion y, solo si ya esta
+    escrito con @ en la cabecera del LIVE, el username. No toca la pantalla."""
+    host = _host_block(root)
+    visible = host.attrib.get("text", "").strip() if host is not None else ""
+    username = None
+    if root is None:
+        return visible, None
+    for n in root.iter("node"):
+        y1 = _bounds(n)[1]
+        x1 = _bounds(n)[0]
+        if y1 >= _y(400) or x1 > SCREEN_W // 2:
+            continue
+        for key in ("text", "content-desc"):
+            t = (n.attrib.get(key) or "").strip()
+            if not t:
+                continue
+            m = _AT_USER_RE.match(t) or _AT_IN_TEXT_RE.search(t)
+            if m:
+                username = m.group(1)
+                break
+        if username:
+            break
+    return visible, username
+
+
+def _record_seen_league(root, liga):
+    """Guarda lo que ya se ve del anfitrion + liga. Sin toques, sin dump extra y sin esperas.
+
+    El @ solo se guarda si ya aparece en la cabecera. Si solo hay nombre visible,
+    se anota aparte (no se hace pasar por @) y no sirve como semilla HTTP.
+    """
+    if not liga or root is None:
         return
     try:
         from . import semillas
-        root = _tree(d)
-        host = _host_block(root)
-        visible = host.attrib.get("text", "").strip() if host is not None else ""
-        username = _username_from_live(d, root)
-        if username and semillas.observe(username, liga, fuente="telefono", visible=visible):
-            print(f"  [semilla] @{username} visto en {liga}")
+        visible, username = _host_visible_and_at(root)
+        if semillas.observe(liga, username=username, visible=visible, fuente="telefono"):
+            if username:
+                print(f"  [semilla] @{username} visto en {liga}")
+            elif visible:
+                print(f"  [semilla] {liga}: nombre visible {visible!r} (sin @ en pantalla)")
     except Exception as e:
         print(f"  [semilla] no pude guardar ({e})")
 
@@ -299,13 +334,14 @@ def find_league(d, target, max_lives=80):
             if lg in targets:
                 print(f"  >> Encontrada liga {lg}")
                 return lg
-            # Cerrar la hoja y guardar el anfitrion de esa otra liga como semilla.
+            # Cerrar la hoja. La semilla se lee del arbol del LIVE ya cerrado
+            # (ese dump lo hace la busqueda de todos modos; no hay toque extra).
             if not _close_sheet(d):
                 continue
-            if lg:
-                _record_seen_league(d, lg)
-                observed = True
             root = _tree(d)
+            if lg:
+                _record_seen_league(root, lg)
+                observed = True
         ent = _ranking_entrance(root)
         if ent is not None:
             pill = ent.attrib.get("text", "")
@@ -314,7 +350,7 @@ def find_league(d, target, max_lives=80):
                 seen_lg = m.group(1).upper()
                 print(f"  LIVE {i+1}: liga {seen_lg}")
                 if not observed:
-                    _record_seen_league(d, seen_lg)
+                    _record_seen_league(root, seen_lg)
             elif not m and opened_here:
                 # ya se abrio la hoja de este LIVE y no era de liga: no reabrir
                 pass

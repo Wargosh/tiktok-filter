@@ -189,7 +189,8 @@ def _http(args):
               + ", ".join(f"{lg} ({n} grupo{'s' if n > 1 else ''})" for lg, n in sorted(others.items())))
     if missing:
         print(f"No encontre: {', '.join(missing)}. Prueba de nuevo mas tarde (cuando haya mas gente en LIVE),")
-        print("deja correr el modo telefono un rato (guarda semillas de otras ligas) o usa extraer.bat.")
+        print("el telefono solo deja semilla HTTP si el @ del anfitrion ya se veia, o si extrajo el ranking.")
+        print("Tambien puedes usar extraer.bat.")
     print(f"Fin: {datetime.now():%H:%M:%S}  ({time.time() - t0:.0f} s)")
 
 

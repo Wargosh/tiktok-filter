@@ -103,7 +103,7 @@ Si un puesto no se pudo leer, queda con el username vacío y se guarda una captu
 
 Además del modo con celular existe un modo que pide el ranking de la liga **directamente a TikTok por internet**, sin tocar el celular, y junta varios **grupos** de cada liga. Doble clic en `extraer_http.bat` y escribir las ligas igual que en `extraer.bat` (por ejemplo `C1,C2,C3`), o desde consola `python main.py http --liga C1,C2,C3`. Necesita la sesión de TikTok (`sessionid`), que se pide una sola vez.
 
-Puede arrancar **sin datos previos**: si no hay `conocidos.json` ni salidas antiguas, descubre salas por el feed LIVE de TikTok. El modo teléfono, mientras busca una liga, guarda anfitriones de otras ligas como semilla en `output/http/` para la próxima corrida HTTP.
+Puede arrancar **sin datos previos**: si no hay `conocidos.json` ni salidas antiguas, intenta el feed LIVE de TikTok (`webcast/feed`). Ese feed **no está verificado en vivo** en este cambio. El modo teléfono, mientras busca una liga, anota liga y anfitrión **sin toques extra**: el `@` solo se guarda si ya estaba en pantalla; si no, queda el nombre visible aparte y no se usa como semilla HTTP.
 
 El modo con celular (`extraer.bat`) **sigue funcionando igual**.
 
@@ -122,9 +122,9 @@ sam/export.py       guarda Excel y txt
 Flujo de `ranking.scrape()`:
 
 1. **Liga.** Si se pasó `--liga` y la abierta es otra, se llama a `find_league()`:
-   - lee la pastilla `tv_ranking_entrance_text`. Si dice "League XX" y no es la buscada, guarda el anfitrión como semilla HTTP y pasa al siguiente LIVE;
+   - lee la pastilla `tv_ranking_entrance_text`. Si dice "League XX" y no es la buscada, anota liga y anfitrión (sin toques) y pasa al siguiente LIVE;
    - si solo dice "Daily No. X", abre la hoja (sondea hasta que aparezca la lista, sin espera fija larga), toca "League" y lee la liga;
-   - si no coincide, cierra la hoja, guarda semilla y pasa al siguiente LIVE. Prueba hasta `max_lives_search` LIVEs.
+   - si no coincide, cierra la hoja, anota lo visible y pasa al siguiente LIVE. Prueba hasta `max_lives_search` LIVEs.
    - Para entrar a un LIVE o esperar animaciones se **sondea** la pantalla (activity / lista) en lugar de dormir 5 s fijos.
 2. `select_league_tab()` y `scroll_to_top()` para empezar en el puesto 1.
 3. Lee las filas visibles del `RecyclerView` scrollable que contiene nodos `user_name`:
@@ -160,7 +160,7 @@ Por eso el script solo usa ids estables y textos:
 | `http_max_ranklist` | `25` | Modo HTTP: máximo de rankings pedidos (con sesión) por corrida |
 | `http_max_lookups` | `200` | Modo HTTP: máximo de consultas públicas "¿está en LIVE?" por corrida |
 | `http_max_grupos_por_liga` | `5` | Modo HTTP: cuántos grupos distintos juntar de cada liga |
-| `http_max_feed` | `3` | Modo HTTP: páginas del feed LIVE al arrancar sin semillas o al agotar conocidos |
+| `http_max_feed` | `3` | Modo HTTP: páginas del feed LIVE (no verificado en vivo) al arrancar sin semillas o al agotar conocidos |
 | `http_delay_lookup_sec` | `0.8` | Modo HTTP: pausa entre consultas públicas (varía ±50 %) |
 | `http_delay_ranklist_sec` | `4.0` | Modo HTTP: pausa entre rankings (varía ±40 %) |
 | `http_delay_feed_sec` | `3.0` | Modo HTTP: pausa entre páginas del feed (varía ±40 %) |

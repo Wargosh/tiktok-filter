@@ -36,7 +36,7 @@ class TestSemillas(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_observe_writes_jsonl_and_conocidos(self):
-        ok = semillas.observe("creador_x", "C2", fuente="telefono", visible="Nombre")
+        ok = semillas.observe("C2", username="creador_x", fuente="telefono", visible="Nombre")
         self.assertTrue(ok)
         lines = (self.http / "observados.jsonl").read_text(encoding="utf-8").strip().splitlines()
         self.assertEqual(len(lines), 1)
@@ -48,13 +48,23 @@ class TestSemillas(unittest.TestCase):
         known = http_liga.load_known()
         self.assertEqual(known.get("creador_x"), "C2")
 
+    def test_visible_name_is_not_used_as_username(self):
+        ok = semillas.observe("B3", visible="Nombre Visible", fuente="telefono")
+        self.assertTrue(ok)
+        row = json.loads((self.http / "observados.jsonl").read_text(encoding="utf-8").strip())
+        self.assertEqual(row["visible"], "Nombre Visible")
+        self.assertNotIn("username", row)
+        self.assertEqual(semillas.load_observados(), {})
+        self.assertNotIn("Nombre Visible", http_liga.load_known())
+        self.assertFalse((self.http / "conocidos.json").exists())
+
     def test_observe_rejects_bad_liga(self):
-        self.assertFalse(semillas.observe("u", "Z9"))
+        self.assertFalse(semillas.observe("Z9", username="u"))
         self.assertFalse((self.http / "observados.jsonl").exists())
 
     def test_load_observados_last_wins(self):
-        semillas.observe("u1", "B1")
-        semillas.observe("u1", "C3")
+        semillas.observe("B1", username="u1")
+        semillas.observe("C3", username="u1")
         self.assertEqual(semillas.load_observados()["u1"], "C3")
 
 
@@ -203,6 +213,98 @@ class TestExtractSimulated(unittest.TestCase):
         self.assertEqual(boards, ["R1", "R2"])
         self.assertEqual(client.lookups, 1)  # solo el seed; R2 fue encadenado
         self.assertEqual(len(groups["C1"]), 2)
+
+    def test_other_league_chain_waits_until_wanted_seeds_tried(self):
+        """No pide rankings de otra liga mientras queden conocidos de la liga pedida."""
+        cfg = {**http_liga.DEFAULTS, "http_max_grupos_por_liga": 1, "http_max_feed": 0,
+               "http_max_ranklist": 2, "http_max_lookups": 80,
+               "http_delay_ranklist_sec": 0, "http_delay_lookup_sec": 0}
+        known = {f"c1_off_{i}": "C1" for i in range(45)}
+        known["b2_live"] = "B2"
+        http_liga.save_known(known)
+        lookups = []
+        boards = []
+
+        def fake_lookup(self, user):
+            self.lookups += 1
+            lookups.append(user)
+            if user == "b2_live":
+                return "RB2", "AB2"
+            return None
+
+        def fake_board(self, room_id, anchor_id):
+            self.ranklists += 1
+            boards.append((room_id, len(lookups)))
+            rows = [
+                {"puesto": 1, "nombre_visible": "b", "username": "b2_live", "puntos": "1",
+                 "user_id": "AB2", "room_id": ""},
+                {"puesto": 2, "nombre_visible": "x", "username": "b2_chain", "puntos": "1",
+                 "user_id": "AX", "room_id": "RB2b"},
+            ]
+            if room_id == "RB2b":
+                rows = [{"puesto": 1, "nombre_visible": "x", "username": "b2_chain", "puntos": "1",
+                         "user_id": "AX", "room_id": ""}]
+            return "B2", rows
+
+        with mock.patch.object(http_liga.Client, "lookup", fake_lookup), \
+             mock.patch.object(http_liga.Client, "board", fake_board), \
+             mock.patch.object(http_liga.random, "shuffle", lambda seq: None):
+            groups, client = http_liga.extract(["C1"], cfg, session="fake_session_token_xxxx")
+        self.assertNotIn("C1", groups)
+        c1_lookups = [u for u in lookups if u.startswith("c1_off_")]
+        self.assertEqual(len(c1_lookups), 45)
+        self.assertIn("b2_live", lookups)
+        # Ningun ranking antes de haber mirado los 45 conocidos de C1.
+        self.assertTrue(boards)
+        self.assertGreaterEqual(boards[0][1], 45)
+        self.assertEqual(boards[0][0], "RB2")
+        # Con tope 2 no se pueden gastar los dos rankings en la cadena B2
+        # antes de terminar los lookups de C1.
+        self.assertLessEqual(client.ranklists, 2)
+
+
+class TestSeedReadWithoutTaps(unittest.TestCase):
+    def _live_root(self, host_text, extra_at=None):
+        import xml.etree.ElementTree as ET
+        root = ET.Element("hierarchy")
+        ET.SubElement(root, "node", {
+            "resource-id": "com.zhiliaoapp.musically:id/user_name",
+            "text": host_text,
+            "bounds": "[40,90][420,170]",
+            "package": "com.zhiliaoapp.musically",
+        })
+        if extra_at:
+            ET.SubElement(root, "node", {
+                "text": extra_at,
+                "bounds": "[40,180][300,230]",
+                "package": "com.zhiliaoapp.musically",
+            })
+        return root
+
+    def test_reads_at_only_when_already_visible(self):
+        visible, username = ranking._host_visible_and_at(self._live_root("Nick", "@host_real"))
+        self.assertEqual(visible, "Nick")
+        self.assertEqual(username, "host_real")
+        visible, username = ranking._host_visible_and_at(self._live_root("Nick"))
+        self.assertEqual(visible, "Nick")
+        self.assertIsNone(username)
+
+    def test_record_does_not_tap_or_dump(self):
+        calls = {"tree": 0, "click": 0, "press": 0}
+
+        def boom_tree(*a, **k):
+            calls["tree"] += 1
+            raise AssertionError("no debe volcar la pantalla otra vez")
+
+        saved = []
+        root = self._live_root("SoloNombre")
+        with mock.patch.object(ranking, "_tree", boom_tree), \
+             mock.patch.object(ranking, "_username_from_live", side_effect=AssertionError("no tocar")), \
+             mock.patch("sam.semillas.observe", side_effect=lambda *a, **k: saved.append(k) or True):
+            ranking._record_seen_league(root, "D2")
+        self.assertEqual(calls["tree"], 0)
+        self.assertEqual(saved[0].get("username"), None)
+        self.assertEqual(saved[0].get("visible"), "SoloNombre")
 
 
 class TestPollHelpers(unittest.TestCase):
