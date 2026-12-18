@@ -14,6 +14,17 @@ from .device import dump_screen, sleep
 from . import respaldo
 from .guard import NotInTikTok
 
+
+def _poll(pred, timeout, interval=0.3):
+    """Sondea hasta que pred() sea verdadero o se acabe el tiempo. Evita sleep fijos largos."""
+    import time
+    end = time.time() + timeout
+    while time.time() < end:
+        if pred():
+            return True
+        sleep(interval, jitter=False)
+    return bool(pred())
+
 BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 FOLLOWERS_RE = re.compile(r"(followers|seguidores)", re.I)
 
@@ -168,12 +179,7 @@ def _close_sheet(d):
     termine la animacion. 'atras' solo como ultimo recurso y solo si la hoja sigue
     visible de forma estable (si no, 'atras' saca del LIVE)."""
     def _gone(wait):
-        t = 0.0
-        while t < wait:
-            sleep(0.5); t += 0.5
-            if _ranking_list(_tree(d)) is None:
-                return True
-        return False
+        return _poll(lambda: _ranking_list(_tree(d)) is None, timeout=wait, interval=0.2)
 
     lst = _ranking_list(_tree(d))
     if lst is None:
@@ -182,11 +188,11 @@ def _close_sheet(d):
     # arrastrar la hoja hacia abajo (tocar el video puede sacar del LIVE)
     for _ in range(2 if top - _y(150) >= _y(250) else 0):
         d.swipe(_x(540), top - _y(150), _x(540), _y(2300), duration=0.3)
-        if _gone(3.0):
+        if _gone(2.0):
             return True
     if _ranking_list(_tree(d)) is not None and _in_live(d):
         d.press("back")
-        if _gone(3.0):
+        if _gone(2.0):
             return True
     print("  [aviso] no pude cerrar la hoja del ranking")
     return False
@@ -205,7 +211,10 @@ def _in_live(d):
 
 def ensure_in_live(d, tries=4):
     """Si no estamos dentro de un LIVE (p. ej. en el feed de videos normales),
-    entra por el icono LIVE de arriba a la izquierda. Devuelve True si quedo en un LIVE."""
+    entra por el icono LIVE de arriba a la izquierda. Devuelve True si quedo en un LIVE.
+
+    Antes se esperaba 5 s fijos tras cada intento (hasta 20 s si fallaba). Ahora se
+    sondea la activity y se sigue en cuanto aparece LivePlayActivity (tope ~2.2 s)."""
     for _ in range(tries):
         if _in_live(d):
             return True
@@ -223,11 +232,33 @@ def ensure_in_live(d, tries=4):
         else:
             print(f"  [live] pantalla inesperada ({act.split('.')[-1]}): atras")
             d.press("back")
-        sleep(5.0)
+        if _poll(_in_live_bound(d), timeout=2.2, interval=0.35):
+            return True
     ok = _in_live(d)
     if not ok:
         print("  [live] no pude entrar a un LIVE")
     return ok
+
+
+def _in_live_bound(d):
+    """Callable sin argumentos para _poll (el device se captura en el cierre)."""
+    return lambda: _in_live(d)
+
+
+def _record_seen_league(d, liga):
+    """Guarda anfitrion + liga como semilla del modo HTTP. No debe tumbar la busqueda."""
+    if not liga:
+        return
+    try:
+        from . import semillas
+        root = _tree(d)
+        host = _host_block(root)
+        visible = host.attrib.get("text", "").strip() if host is not None else ""
+        username = _username_from_live(d, root)
+        if username and semillas.observe(username, liga, fuente="telefono", visible=visible):
+            print(f"  [semilla] @{username} visto en {liga}")
+    except Exception as e:
+        print(f"  [semilla] no pude guardar ({e})")
 
 
 def _host_sig(d):
@@ -250,7 +281,10 @@ def find_league(d, target, max_lives=80):
     _set_screen(d)
     """Desde un LIVE, pasa de LIVE en LIVE hasta encontrar uno cuya liga este en `target`
     (una liga o varias: 'C5' / 'C5,C4' / {'C5','C4'}). Deja abierto su ranking en la
-    pestana de liga y devuelve la liga encontrada (o None)."""
+    pestana de liga y devuelve la liga encontrada (o None).
+
+    Mientras busca, las ligas que ve (aunque no sean la pedida) se guardan como semilla
+    HTTP: anfitrion + liga + momento en output/http/."""
     targets = _targets(target)
     print(f"  Buscando liga: {', '.join(sorted(targets))}")
     opened_here = False
@@ -258,21 +292,29 @@ def find_league(d, target, max_lives=80):
         if not ensure_in_live(d):
             return False
         root = _tree(d)
+        observed = False
         if _ranking_list(root) is not None:
             lg = current_league(root=root)
             print(f"  LIVE {i+1}: liga {lg}")
             if lg in targets:
                 print(f"  >> Encontrada liga {lg}")
                 return lg
+            # Cerrar la hoja y guardar el anfitrion de esa otra liga como semilla.
             if not _close_sheet(d):
                 continue
+            if lg:
+                _record_seen_league(d, lg)
+                observed = True
             root = _tree(d)
         ent = _ranking_entrance(root)
         if ent is not None:
             pill = ent.attrib.get("text", "")
             m = LEAGUE_RE.search(pill)
             if m and m.group(1).upper() not in targets:
-                print(f"  LIVE {i+1}: liga {m.group(1).upper()}")
+                seen_lg = m.group(1).upper()
+                print(f"  LIVE {i+1}: liga {seen_lg}")
+                if not observed:
+                    _record_seen_league(d, seen_lg)
             elif not m and opened_here:
                 # ya se abrio la hoja de este LIVE y no era de liga: no reabrir
                 pass
@@ -282,7 +324,8 @@ def find_league(d, target, max_lives=80):
             else:
                 opened_here = True
                 d.click(*_center(ent))
-                sleep(2.0)
+                # Antes: sleep(2.0) fijo. Ahora sigue en cuanto aparece la lista.
+                _poll(lambda: _ranking_list(_tree(d)) is not None, timeout=1.8, interval=0.25)
                 select_league_tab(d)
                 continue
         if ent is None:
@@ -297,7 +340,7 @@ def find_league(d, target, max_lives=80):
             # dentro de un LIVE pero sin cabecera visible: hay un panel encima
             print("  [aviso] hay un panel encima del LIVE; lo cierro con 'atras'")
             d.press("back")
-            sleep(2.0)
+            _poll(lambda: _host_sig(d) is not None, timeout=1.5, interval=0.3)
             if not ensure_in_live(d):
                 return False
             before = _host_sig(d)
@@ -308,7 +351,7 @@ def find_league(d, target, max_lives=80):
             # no cambio de LIVE: hay alguna hoja/panel encima que se come el deslizar
             print("  [aviso] el LIVE no cambio; cierro lo que este abierto con 'atras'")
             d.press("back")
-            sleep(2.0)
+            _poll(lambda: _host_sig(d) != before, timeout=1.5, interval=0.3)
     print(f"No encontre un LIVE de las ligas {', '.join(sorted(targets))} en {max_lives} intentos.")
     return None
 
@@ -320,7 +363,7 @@ def select_league_tab(d):
                 and _y(900) < _bounds(n)[1] < _y(1300))
     if tab is not None:
         d.click(*_center(tab))
-        sleep(0.9)
+        _poll(lambda: current_league(d) is not None, timeout=1.0, interval=0.2)
         return True
     return False
 
@@ -334,11 +377,11 @@ def reopen_ranking(d):
         ent = _ranking_entrance(root)
         if ent is not None:
             d.click(*_center(ent))
-            sleep(2.0)
+            _poll(lambda: _ranking_list(_tree(d)) is not None, timeout=1.8, interval=0.25)
             select_league_tab(d)
             if _ranking_list(_tree(d)) is not None:
                 return True
-        sleep(1.0)
+        sleep(0.6)
     return False
 
 

@@ -86,22 +86,21 @@ Conclusión: para tener **más usuarios de cada liga** hay que juntar varios gru
 
 ### 5. Creadores conocidos (semillas) y cómo busca
 
-El modo HTTP no puede "navegar" por LIVEs como el celular. En su lugar usa una lista de **creadores conocidos**:
+El modo HTTP no navega la UI como el celular. Usa **semillas** y, si hace falta, el **feed LIVE**:
 
-1. **`output/http/conocidos.json`**: guarda, por liga, los usuarios que han aparecido en rankings.
-2. Los archivos viejos `output/ranking_*.txt` y `output/respaldo/parcial_*.tsv` (también se leen; `conocidos.json` manda si hay diferencia).
+1. **`output/http/conocidos.json`**: usuarios por liga vistos en rankings HTTP o guardados desde el teléfono.
+2. **`output/http/observados.jsonl`**: historial del modo teléfono (anfitrión + liga + momento) mientras busca otra liga.
+3. Archivos viejos `output/ranking_*.txt` y `output/respaldo/parcial_*.tsv` (`conocidos.json` manda si hay diferencia).
 
-En cada corrida:
-1. Elige al azar creadores conocidos de las ligas que faltan y mira **cuáles están en LIVE** (consulta pública, sin sesión).
-2. Si no encuentra a nadie de esas ligas en LIVE y todavía no tiene ningún grupo de alguna liga pedida,
-   prueba también con conocidos de otras ligas, por si se movieron de liga.
-3. A cada LIVE encontrado le pide el **ranking de liga** (con la sesión). Ese ranking dice de qué liga es y trae 99 usuarios.
-4. **Todos** los usuarios de cada ranking, de la liga que sea, se agregan a `conocidos.json`. Así la lista **crece**
-   en cada corrida y la próxima vez encuentra LIVE más rápido.
-5. Si el ranking es de una liga pedida y es un **grupo nuevo** (comparte menos de la mitad de sus usuarios con los grupos
-   que ya tenía), se guarda como grupo nuevo. Si es repetido, se avisa: *"C1: es un grupo que ya tenia"*.
-6. Termina cuando junta `http_max_grupos_por_liga` grupos de cada liga pedida, cuando llega a un tope de peticiones,
-   o cuando ya no quedan conocidos por probar.
+En cada corrida (en este orden, con pausas entre peticiones):
+1. Si ya hay salas en vivo encadenadas (de un ranking anterior, campo `room_id`), pide su ranking **sin** consulta pública.
+2. Elige creadores conocidos de las ligas que faltan y mira **cuáles están en LIVE** (consulta pública).
+3. Si no hay semillas, o se agotaron, pide páginas del **feed LIVE** (`webcast/feed`, con sesión) y clasifica esas salas.
+4. Cada ranking dice la liga (`owner_rank`) y trae ~99 usuarios; todos pasan a `conocidos.json`.
+5. Un grupo nuevo de una liga pedida se guarda si comparte menos de la mitad de usuarios con los ya tenidos.
+6. Termina al juntar `http_max_grupos_por_liga` grupos por liga pedida, al llegar a un tope, o al no quedar fuentes.
+
+Así una máquina limpia (sin `output/`) puede arrancar igual: solo hace falta la sesión. Correr antes el modo teléfono ayuda porque deja semillas de otras ligas.
 
 ### 6. Resultados
 
@@ -137,8 +136,10 @@ Si una clave no está en `config.json`, se usa este valor por defecto:
 | `http_max_ranklist` | `25` | Máximo de rankings de liga pedidos (con sesión) por corrida |
 | `http_max_lookups` | `200` | Máximo de consultas públicas "¿está en LIVE?" por corrida |
 | `http_max_grupos_por_liga` | `5` | Cuántos grupos distintos juntar de cada liga pedida |
-| `http_delay_lookup_sec` | `1.0` | Pausa entre consultas públicas, con variación de ±50 % |
-| `http_delay_ranklist_sec` | `5.0` | Pausa entre rankings, con variación de ±40 % |
+| `http_max_feed` | `3` | Páginas del feed LIVE al arrancar sin semillas o al agotar conocidos |
+| `http_delay_lookup_sec` | `0.8` | Pausa entre consultas públicas, con variación de ±50 % |
+| `http_delay_ranklist_sec` | `4.0` | Pausa entre rankings, con variación de ±40 % |
+| `http_delay_feed_sec` | `3.0` | Pausa entre páginas del feed, con variación de ±40 % |
 
 Bajar los topes o subir las pausas hace el uso más discreto. Subirlos permite buscar más grupos, pero hace más peticiones.
 
@@ -146,7 +147,7 @@ Bajar los topes o subir las pausas hace el uso más discreto. Subirlos permite b
 
 | Qué pasa | Qué hacer |
 |---|---|
-| **"No encontre: C4"** en el resumen | No había ningún conocido de esa liga en LIVE en ese momento, o se alcanzó un tope. Prueba de nuevo más tarde (cuando haya más gente en LIVE) o usa el modo con celular `extraer.bat`. |
+| **"No encontre: C4"** en el resumen | No había LIVE de esa liga en el feed ni en semillas, o se alcanzó un tope. Prueba más tarde, deja que el modo teléfono recoja semillas, o usa `extraer.bat`. |
 | Muchos *"... es un grupo que ya tenia"* | Se encontraron LIVE de grupos que ya tenías. Es normal: pasa también cuando el anfitrión está en ese grupo pero fuera de los 99 primeros. Sube `http_max_ranklist` un poco si quieres seguir buscando. |
 | **"Llegue al tope de rankings / consultas de esta corrida"** | Se acabó el tope. Lo ya encontrado se guarda igual. Se puede subir `http_max_ranklist` / `http_max_lookups` en `config.json`. |
 | **"La sesión de TikTok caducó..."** (código `20003`) | Vuelve a copiar el `sessionid` como en §3. |
@@ -162,12 +163,13 @@ Bajar los topes o subir las pausas hace el uso más discreto. Subirlos permite b
 
 | Archivo | Qué hace |
 |---|---|
-| `sam/http_liga.py` | Todo el modo HTTP: sesión, consultas, lectura del ranking, conocidos, grupos y guardado |
-| `main.py` (`_http`) | Comando `python main.py http --liga ...`: valida ligas, gestiona la sesión (la pide si falta o caducó), llama a `extract` y escribe el resumen |
-| `extraer_http.bat` | Lanzador de doble clic: detecta Python (`.venv` o `python\` portable), pregunta y valida ligas con `python -m sam.ligas`, abre `output` al final |
+| `sam/http_liga.py` | Modo HTTP: sesión, feed LIVE, consultas, ranking, conocidos, grupos y guardado |
+| `sam/semillas.py` | Observaciones del teléfono (`observados.jsonl`) y actualización de `conocidos.json` |
+| `main.py` (`_http`) | Comando `python main.py http --liga ...`: valida ligas, gestiona la sesión, llama a `extract` |
+| `extraer_http.bat` | Lanzador de doble clic: detecta Python, pregunta ligas, abre `output` al final |
 | `config.example.json` | Claves `http_*` con sus valores por defecto |
 
-El modo celular (`extraer.bat`, `main.py run`, `sam/ranking.py`) no cambia.
+El modo celular (`extraer.bat`, `main.py run`) sigue disponible; al buscar liga guarda semillas para el HTTP.
 
 ### 10. Endpoints usados
 
@@ -175,7 +177,12 @@ El modo celular (`extraer.bat`, `main.py run`, `sam/ranking.py`) no cambia.
    `GET https://www.tiktok.com/api-live/user/room/?aid=1988&app_name=tiktok_web&device_platform=web_pc&sourceType=54&uniqueId=<usuario>`
    - `data.user.status == 2` significa en LIVE. De ahí salen `data.user.roomId` y `data.user.id` (id del anfitrión).
 
-2. **Ranking de liga** (necesita la sesión: cookie `sessionid=<valor>`)
+2. **Feed LIVE** (necesita sesión; arranque sin semillas)
+   `GET https://webcast.tiktok.com/webcast/feed/?...` con `channel_id=86` y los parámetros web completos.
+   - De cada ítem se lee `id_str` (room), `owner.id_str` (anchor) y `owner.display_id` / `unique_id`.
+   - Paginación suave con `max_time` del `extra` de la respuesta. Tope: `http_max_feed` páginas.
+
+3. **Ranking de liga** (necesita la sesión: cookie `sessionid=<valor>`)
    `GET https://webcast.tiktok.com/webcast/ranklist/list/v2/?...` con `room_id`, `anchor_id`, **`rank_type=16`**
    y un conjunto de parámetros web "completos" (`version_code=180800`, `live_id=12`, `identity=audience`, `region=EC`,
    zona horaria, pantalla, etc., ver `FULL` en `sam/http_liga.py`).
@@ -184,17 +191,17 @@ El modo celular (`extraer.bat`, `main.py run`, `sam/ranking.py`) no cambia.
    - `rank_type=13` respondió `10002 "Rank League PushIM Error"`: no sirve para la liga.
    - **No hizo falta firmar** la petición (X-Bogus, X-Gnarly, msToken) en las pruebas del 8-dic-2026.
 
-3. **Lectura de la respuesta**
+4. **Lectura de la respuesta**
    - Ranking: `data.rank_view.ranks[]`, cada fila con:
      - `rank` → Puesto
      - `rank_user.display_id` → Username
      - `rank_user.nickname` → Nombre visible
      - `score_description` (o `score`) → Puntos
-     - `room_id_str` distinto de `0` si ese usuario está en LIVE (se lee, pero hoy no se usa para elegir a quién consultar).
+     - `room_id_str` distinto de `0` si ese usuario está en LIVE → se **encadena** (ranking directo, sin lookup).
    - Liga del grupo: se busca en `data.rank_view.owner_rank` un texto como `A1`/`C5` en **`tip_text`** y,
      si no aparece, en `string_value`. Si no se encuentra una liga válida (A1-D5), ese ranking se descarta.
 
-4. **Grupos**
+5. **Grupos**
    - Dos rankings son del mismo grupo si comparten al menos el 50 % de los usuarios del más chico (`_same_group`).
    - No se puede pedir una liga o un grupo concreto por parámetro: se pide el ranking del LIVE y sale el grupo del anfitrión.
      En la prueba, pasar `class_type` no cambió el resultado.

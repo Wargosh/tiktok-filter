@@ -9,6 +9,8 @@
   "http_max_ranklist": 25,
   "http_max_lookups": 200,
   "http_max_grupos_por_liga": 5,
-  "http_delay_lookup_sec": 1.0,
-  "http_delay_ranklist_sec": 5.0
+  "http_max_feed": 3,
+  "http_delay_lookup_sec": 0.8,
+  "http_delay_ranklist_sec": 4.0,
+  "http_delay_feed_sec": 3.0
 }
