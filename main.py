@@ -188,8 +188,9 @@ def _http(args):
         print("Tambien vi (guardado en output/http/conocidos.json para la proxima): "
               + ", ".join(f"{lg} ({n} grupo{'s' if n > 1 else ''})" for lg, n in sorted(others.items())))
     if missing:
-        print(f"No encontre: {', '.join(missing)}. Prueba de nuevo mas tarde (cuando haya mas gente en LIVE)")
-        print("o usa el modo con celular: extraer.bat")
+        print(f"No encontre: {', '.join(missing)}. Prueba de nuevo mas tarde (cuando haya mas gente en LIVE),")
+        print("el telefono solo deja semilla HTTP si el @ del anfitrion ya se veia, o si extrajo el ranking.")
+        print("Tambien puedes usar extraer.bat.")
     print(f"Fin: {datetime.now():%H:%M:%S}  ({time.time() - t0:.0f} s)")
 
 
