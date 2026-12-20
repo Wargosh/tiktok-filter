@@ -189,8 +189,9 @@ Por eso el script solo usa ids estables y textos:
 | `http_delay_lookup_sec` | `0.8` | Modo HTTP: pausa entre consultas públicas (varía ±50 %) |
 | `http_delay_ranklist_sec` | `4.0` | Modo HTTP: pausa entre rankings (varía ±40 %) |
 | `http_delay_feed_sec` | `3.0` | Modo HTTP: pausa entre páginas del feed (varía ±40 %) |
-| `http_usar_cel_semillas` | `true` | Modo HTTP: si faltan ligas y hay celular libre por ADB, busca 1 semilla rápida en LIVE (`false` = solo HTTP aislado) |
+| `http_usar_cel_semillas` | `true` | Modo HTTP: si faltan ligas o tienen menos de `http_min_usuarios_por_liga` y hay celular libre por ADB, busca 1 semilla rápida en LIVE (`false` = solo HTTP aislado) |
 | `http_cel_semillas_max_lives` | `35` | Modo HTTP híbrido: tope de LIVEs a revisar al buscar semilla rápida en el celular |
+| `http_min_usuarios_por_liga` | `99` | Modo HTTP híbrido: umbral mínimo de usuarios únicos por liga antes de buscar otra semilla en el celular (HTTP siempre guarda todos los disponibles: 99+) |
 
 ### Protección contra llamadas y notificaciones (`sam/guard.py`)
 Todos los toques, swipes y "atrás" pasan por `SafeDevice`. Si TikTok acaba de comprobarse, el "atrás" de la misma fila no repite la consulta, y el chequeo de notificaciones se reutiliza unos segundos. Antes de actuar:

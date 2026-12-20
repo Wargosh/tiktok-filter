@@ -54,6 +54,7 @@ DEFAULTS = {
     "http_delay_feed_sec": 3.0,    # pausa entre paginas del feed (+- 40 %)
     "http_usar_cel_semillas": True,  # si faltan ligas y hay cel libre por ADB, busca 1 semilla rapida
     "http_cel_semillas_max_lives": 35,  # tope de LIVEs a revisar al buscar semilla rapida en el cel
+    "http_min_usuarios_por_liga": 99,  # umbral minimo de usuarios unicos antes de buscar otro grupo en el cel
 }
 
 
@@ -160,17 +161,26 @@ class Client:
         self._last_rank = 0.0
         self._feed_max_time = 0
         self._feed_dead = False
+        self.last_lookup_missing = False
+        self.last_board_ok = False
 
     def lookup(self, user):
         """(room_id, anchor_id) si el usuario esta en LIVE ahora; si no, None. Sin sesion."""
+        self.last_lookup_missing = False
         if self.lookups >= self.cfg["http_max_lookups"]:
             raise CapReached("consultas")
         self.lookups += 1
         _pause(self.cfg["http_delay_lookup_sec"], 0.5)
         q = urllib.parse.urlencode({**BASE, "sourceType": "54", "uniqueId": user.lstrip("@")})
         try:
-            u = _get("https://www.tiktok.com/api-live/user/room/?" + q).get("data", {}).get("user", {})
+            resp = _get("https://www.tiktok.com/api-live/user/room/?" + q)
         except Exception:
+            return None
+        if not isinstance(resp, dict):
+            return None
+        u = (resp.get("data") or {}).get("user") or {}
+        if resp.get("statusCode") in (10202, 10221) and not u.get("id"):
+            self.last_lookup_missing = True
             return None
         if u.get("status") == 2 and u.get("roomId") not in (None, "", "0") and u.get("id"):
             return str(u["roomId"]), str(u["id"])
@@ -178,6 +188,7 @@ class Client:
 
     def board(self, room_id, anchor_id):
         """Ranking de liga del grupo del anfitrion: (liga, filas). Necesita sesion."""
+        self.last_board_ok = False
         if self.ranklists >= self.cfg["http_max_ranklist"]:
             raise CapReached("rankings")
         wait = self.cfg["http_delay_ranklist_sec"] * random.uniform(0.6, 1.4) - (time.time() - self._last_rank)
@@ -198,6 +209,7 @@ class Client:
             msg = (d.get("data") or {}).get("message", "")
             print(f"  TikTok respondio {code} {msg}")
             return None, []
+        self.last_board_ok = True
         return parse(d)
 
     def feed_lives(self):
@@ -305,6 +317,29 @@ def lives_in_rows(rows):
 
 # ---------------- conocidos (semillas) ----------------
 
+def _read_known_file():
+    """Lee conocidos.json -> ({username: liga}, set(descartados))."""
+    if not KNOWN_FILE.exists():
+        return {}, set()
+    try:
+        data = json.loads(KNOWN_FILE.read_text(encoding="utf-8"))
+    except Exception as e:
+        print(f"No pude leer {KNOWN_FILE.name}: {e}")
+        return {}, set()
+    ligas = data.get("ligas", data) if isinstance(data, dict) else {}
+    known = {}
+    if isinstance(ligas, dict):
+        for lg, users in ligas.items():
+            if lg in VALID and isinstance(users, list):
+                for u in users:
+                    clean = str(u or "").strip().lstrip("@")
+                    if clean:
+                        known[clean] = lg
+    raw_disc = data.get("descartados", []) if isinstance(data, dict) else []
+    discarded = {str(u or "").strip().lstrip("@") for u in raw_disc if str(u or "").strip().lstrip("@")}
+    return known, discarded
+
+
 def load_known():
     """{username: liga}. Archivos de output/, observados del telefono, luego conocidos.json."""
     known = {}
@@ -339,26 +374,26 @@ def load_known():
             known[u] = lg
     except Exception:
         pass
-    if KNOWN_FILE.exists():
-        try:
-            data = json.loads(KNOWN_FILE.read_text(encoding="utf-8"))
-            ligas = data.get("ligas", data)  # acepta el formato viejo {liga: [usuarios]}
-            for lg, users in ligas.items():
-                if lg in VALID:
-                    for u in users:
-                        known[u] = lg
-        except Exception as e:
-            print(f"No pude leer {KNOWN_FILE.name}: {e}")
+    file_known, discarded = _read_known_file()
+    for u in discarded:
+        known.pop(u, None)
+    for u, lg in file_known.items():
+        known[u] = lg
     return known
 
 
-def save_known(known):
+def save_known(known, discarded=None):
     HTTP_DIR.mkdir(parents=True, exist_ok=True)
+    if discarded is None:
+        _, discarded = _read_known_file()
+    discarded_clean = sorted(u for u in (discarded or ()) if u and u not in known)
     ligas = {}
     for u, lg in known.items():
         ligas.setdefault(lg, []).append(u)
     data = {"actualizado": datetime.now().strftime("%Y-%m-%d %H:%M"),
             "ligas": {lg: sorted(ligas[lg]) for lg in sorted(ligas)}}
+    if discarded_clean:
+        data["descartados"] = discarded_clean
     tmp = KNOWN_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     os.replace(tmp, KNOWN_FILE)
@@ -372,27 +407,22 @@ def update_known_users(liga, usernames):
     users = [u.strip().lstrip("@") for u in (usernames or []) if u and u.strip().lstrip("@")]
     if not users:
         return False
-    known = None
     if KNOWN_FILE.exists():
-        try:
-            data = json.loads(KNOWN_FILE.read_text(encoding="utf-8"))
-            ligas = data.get("ligas", data)
-            known = {}
-            for k, vals in ligas.items():
-                if k in VALID:
-                    for u in vals:
-                        known[u] = k
-        except Exception:
-            known = None
-    if known is None:
-        known = load_known()
+        known, discarded = _read_known_file()
+        if not known and not discarded:
+            known = load_known()
+    else:
+        known, discarded = load_known(), set()
     changed = False
     for u in users:
         if known.get(u) != lg:
             known[u] = lg
             changed = True
-    if changed:
-        save_known(known)
+        if u in discarded:
+            discarded.discard(u)
+            changed = True
+    if changed or not KNOWN_FILE.exists():
+        save_known(known, discarded)
     return True
 
 
@@ -413,7 +443,18 @@ def merge_groups(target, extra):
     return target
 
 
-def extract(wanted, cfg, session, priority_users=None):
+def unique_user_count(group_list):
+    """Cantidad de @username unicos no vacios en una lista de grupos."""
+    seen = set()
+    for rows in group_list or []:
+        for r in rows or []:
+            u = (r.get("username") or "").strip().lstrip("@")
+            if u:
+                seen.add(u)
+    return len(seen)
+
+
+def extract(wanted, cfg, session, priority_users=None, existing_groups=None):
     """Busca grupos de las ligas pedidas. Devuelve ({liga: [grupo(filas)]}, client).
 
     Orden de fuentes (perfil bajo: pocas peticiones, con pausas):
@@ -427,6 +468,7 @@ def extract(wanted, cfg, session, priority_users=None):
     c = Client(session, cfg)
     max_g = int(c.cfg["http_max_grupos_por_liga"])
     known = load_known()
+    _, discarded = _read_known_file()
     prio_seeds = []
     if isinstance(priority_users, dict):
         for lg, users in priority_users.items():
@@ -438,7 +480,8 @@ def extract(wanted, cfg, session, priority_users=None):
                     continue
                 if clean not in prio_seeds:
                     prio_seeds.append(clean)
-                known.setdefault(clean, lg)
+                known[clean] = lg
+                discarded.discard(clean)
     elif priority_users:
         for u in priority_users:
             clean = (u or "").strip().lstrip("@")
@@ -448,8 +491,14 @@ def extract(wanted, cfg, session, priority_users=None):
           + (", ".join(f"{lg}:{n}" for lg, n in sorted(_count(known).items())) or "(ninguno)"))
     if not known and not prio_seeds:
         print("Sin semillas previas: voy a descubrir LIVEs por el feed de TikTok.")
-    groups = {}          # liga -> [filas]
-    seen_users = set()   # usuarios ya vistos en algun ranking de esta corrida
+    groups = {lg: list(lst) for lg, lst in (existing_groups or {}).items()}  # liga -> [filas]
+    seen_users = set()   # usuarios ya vistos en algun ranking de esta corrida o previa
+    for lst in groups.values():
+        for rows in lst:
+            for r in rows:
+                u = (r.get("username") or "").strip().lstrip("@")
+                if u:
+                    seen_users.add(u)
     tried = set()
     tried_rooms = set()
     queued_rooms = set()
@@ -467,14 +516,26 @@ def extract(wanted, cfg, session, priority_users=None):
 
     def record(liga, rows, host):
         h = (host or "").strip().lstrip("@")
+        moved = 0
+        old_host_lg = known.get(h) if (h and h != "?") else None
         if h and h != "?":
+            if old_host_lg and old_host_lg != liga:
+                print(f"  [conocidos] @{h} cambio de liga: {old_host_lg} -> {liga}")
             known[h] = liga
+            discarded.discard(h)
             seen_users.add(h)
         for r in rows:
-            if r["username"]:
-                known[r["username"]] = liga
-                seen_users.add(r["username"])
-        save_known(known)
+            u = r["username"]
+            if u:
+                prev = known.get(u)
+                if prev and prev != liga and u != h:
+                    moved += 1
+                known[u] = liga
+                discarded.discard(u)
+                seen_users.add(u)
+        if moved:
+            print(f"  [conocidos] {moved} usuario(s) actualizados hacia {liga}")
+        save_known(known, discarded)
         enqueue_lives(rows)
         lst = groups.setdefault(liga, [])
         if any(_same_group(g, rows) for g in lst):
@@ -489,6 +550,13 @@ def extract(wanted, cfg, session, priority_users=None):
     def pull_board(room_id, anchor_id, host):
         liga, rows = c.board(room_id, anchor_id)
         if not liga or not rows:
+            if not liga and c.last_board_ok:
+                h = (host or "").strip().lstrip("@")
+                if h and h != "?" and h in known:
+                    old_lg = known.pop(h)
+                    discarded.add(h)
+                    save_known(known, discarded)
+                    print(f"  [conocidos] @{h} ya no pertenece a {old_lg} (sin liga en ranking): removido")
             return False
         record(liga, rows, host or "?")
         return True
@@ -592,6 +660,11 @@ def extract(wanted, cfg, session, priority_users=None):
             tried.add(u)
             r = c.lookup(u)
             if not r:
+                if c.last_lookup_missing and u in known:
+                    old_lg = known.pop(u)
+                    discarded.add(u)
+                    save_known(known, discarded)
+                    print(f"  [conocidos] @{u} ya no existe (estaba en {old_lg}): removido")
                 continue
             room_id, anchor_id = r
             if room_id in tried_rooms:

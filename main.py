@@ -220,9 +220,10 @@ def _http(args):
                 return
     if groups is None:
         return
-    missing = [lg for lg in wanted if not groups.get(lg)]
+    min_users = int(cfg.get("http_min_usuarios_por_liga", 99))
+    need_phone = [lg for lg in wanted if http_liga.unique_user_count(groups.get(lg)) < min_users]
     allow_phone = (not no_phone) and (force_phone or cfg.get("http_usar_cel_semillas", True))
-    if missing and allow_phone:
+    if need_phone and allow_phone:
         if not device.has_connected_device(cfg.get("device_serial")):
             if force_phone:
                 print("[aviso] Se paso --cel pero no hay ningun celular conectado por ADB.")
@@ -232,27 +233,34 @@ def _http(args):
                 if not locked:
                     print("[aviso] El celular esta ocupado en otra extraccion; continuo solo en modo HTTP.")
                 else:
-                    print(f"\nFaltan {', '.join(missing)} y hay celular conectado: busco 1 semilla rapida en TikTok...")
+                    detalle = ", ".join(
+                        f"{lg} ({http_liga.unique_user_count(groups.get(lg))}/{min_users})"
+                        if groups.get(lg) else lg
+                        for lg in need_phone
+                    )
+                    print(f"\nFaltan o quedaron incompletas ({detalle}) y hay celular conectado: busco 1 semilla rapida en TikTok...")
                     try:
                         d = device.connect(cfg.get("device_serial"))
                         sd = SafeDevice(d, cfg.get("max_wait_outside_sec", 900))
                         sd.ensure_tiktok()
-                        seeds = ranking.collect_seeds(sd, cfg, missing, per_league=1)
+                        seeds = ranking.collect_seeds(sd, cfg, need_phone, per_league=1)
                     except Exception as e:
                         print(f"[aviso] No pude sacar semillas con el celular ({type(e).__name__}: {e}); sigo con lo ya obtenido.")
-            seeded = [lg for lg in missing if seeds.get(lg)]
+            seeded = [lg for lg in need_phone if seeds.get(lg)]
             if seeded:
                 resumen = ", ".join(f"{lg} (@{seeds[lg][0]})" for lg in seeded)
-                print(f"Semillas conseguidas desde el celular: {resumen}. Reintento HTTP...")
+                print(f"Semillas conseguidas desde el celular: {resumen}. Reintento HTTP para traer todos los disponibles...")
                 try:
-                    extra_groups, _ = http_liga.extract(seeded, cfg, session, priority_users=seeds)
+                    extra_groups, _ = http_liga.extract(
+                        seeded, cfg, session, priority_users=seeds, existing_groups=groups
+                    )
                     http_liga.merge_groups(groups, extra_groups)
                 except http_liga.SessionExpired:
                     print("\nLa sesion de TikTok caduco antes del reintento HTTP. Hay que pegarla de nuevo.")
                     http_liga.forget_session()
                     os.environ.pop("TIKTOK_SESSIONID", None)
             elif seeds == {} and force_phone:
-                print(f"El celular no encontro LIVE de las ligas faltantes: {', '.join(missing)}.")
+                print(f"El celular no encontro LIVE de las ligas pendientes: {', '.join(need_phone)}.")
     stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
     print("\n===== Resumen =====")
     missing = []

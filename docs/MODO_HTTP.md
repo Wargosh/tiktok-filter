@@ -101,8 +101,8 @@ En cada corrida (en este orden, con pausas entre peticiones):
 2. Prueba primero (sin barajar) las semillas recién vistas en LIVE (`priority_users`, cuando vienen del apoyo híbrido con el celular), y luego elige creadores conocidos de las ligas que faltan para mirar cuáles están en LIVE (consulta pública).
 3. Solo cuando ya no quedan conocidos de las ligas pedidas por probar, clasifica de una en una las salas encadenadas: primero las de **liga desconocida** (p. ej. recién venidas del feed) y luego las de otra liga conocida. Así el tope `http_max_ranklist` no se gasta antes en ligas que no pediste.
 4. Si no hay semillas, o se agotaron, pide páginas del **feed LIVE** (`webcast/feed`, con sesión). **Este endpoint no se pudo verificar en vivo** (no había sesión real). Si falla o devuelve 0 salas en la página 1, se marca como no disponible en esa corrida para no repetir peticiones inútiles y sigue con semillas y conocidos.
-5. Cada ranking dice la liga (`owner_rank`) y trae ~99 usuarios; todos pasan a `conocidos.json`.
-6. Un grupo nuevo de una liga pedida se guarda si comparte menos de la mitad de usuarios con los ya tenidos.
+5. Cada ranking dice la liga (`owner_rank`) y trae ~99 usuarios; todos pasan a `conocidos.json`. **Auto-actualización:** si un usuario conocido aparece ahora en otra liga se mueve automáticamente a la nueva liga; si en un ranking válido ya no tiene liga o TikTok informa que la cuenta dejó de existir (`statusCode` `10202`/`10221`), se remueve y se anota en `descartados` para que archivos viejos de `output/` no lo resuciten (y vuelve a entrar si reaparece en una liga válida).
+6. Un grupo nuevo de una liga pedida se guarda si comparte menos de la mitad de usuarios con los ya tenidos. Tanto en HTTP puro como en modo híbrido se guardan **todos los usuarios disponibles** devueltos por TikTok (99 por grupo y múltiples grupos sin recorte: 99, 198, 297...).
 7. Termina al juntar `http_max_grupos_por_liga` grupos por liga pedida, al llegar a un tope, o al no quedar fuentes.
 
 En una máquina limpia el arranque depende del feed. Correr antes el modo teléfono ayuda solo si en algún LIVE el `@` del anfitrión ya era visible, o si luego se extrajo el ranking (esos `@` sí quedan en `output/`).
@@ -111,7 +111,7 @@ En una máquina limpia el arranque depende del feed. Correr antes el modo teléf
 Los dos modos siguen funcionando **aislados**:
 - **Solo celular** (`extraer.bat` / `main.py run ...`): no usa sesión HTTP ni cambia su flujo.
 - **Solo HTTP** (`extraer_http.bat` / `main.py http --liga C5 --sin-cel`, o `"http_usar_cel_semillas": false` en `config.json`): nunca toca el celular ni necesita ADB/`uiautomator2`.
-- **Híbrido automático** (`main.py http --liga C5`, por defecto si `"http_usar_cel_semillas": true`): si después de la pasada HTTP falta alguna liga pedida **y** hay un celular Android libre conectado por ADB (se respeta el candado `logs/.run.lock`: si el celular está ocupado en una extracción aislada, HTTP no lo toca), el programa usa el teléfono solo para buscar **1 semilla `@username` real en LIVE** por cada liga faltante (~15–30 s), libera el candado y relanza HTTP dando prioridad a esa semilla para bajar los ~99 usuarios y encadenar grupos.
+- **Híbrido automático** (`main.py http --liga C5`, por defecto si `"http_usar_cel_semillas": true`): si después de la pasada HTTP alguna liga pedida quedó sin resultados **o con menos de `http_min_usuarios_por_liga` usuarios únicos (por defecto `99`)** **y** hay un celular Android libre conectado por ADB (se respeta el candado `logs/.run.lock`: si el celular está ocupado en una extracción aislada, HTTP no lo toca), el programa usa el teléfono solo para buscar **1 semilla `@username` real en LIVE** por cada liga pendiente (~15–30 s), libera el candado y relanza HTTP pasando los grupos ya obtenidos (`existing_groups`) y dando prioridad a esa semilla para traer **todos los usuarios disponibles** (99 o más, juntando grupos hasta `http_max_grupos_por_liga`).
   - `--sin-cel`: desactiva el apoyo del celular en esa corrida.
   - `--cel`: mantiene el apoyo activo aunque `http_usar_cel_semillas` esté en `false` en `config.json`.
 
@@ -155,8 +155,9 @@ Si una clave no está en `config.json`, se usa este valor por defecto:
 | `http_delay_lookup_sec` | `0.8` | Pausa entre consultas públicas, con variación de ±50 % |
 | `http_delay_ranklist_sec` | `4.0` | Pausa entre rankings, con variación de ±40 % |
 | `http_delay_feed_sec` | `3.0` | Pausa entre páginas del feed, con variación de ±40 % |
-| `http_usar_cel_semillas` | `true` | Si faltan ligas tras HTTP y hay celular libre por ADB, busca 1 semilla rápida en LIVE (false = HTTP siempre aislado) |
+| `http_usar_cel_semillas` | `true` | Si faltan ligas o tienen menos de `http_min_usuarios_por_liga` tras HTTP y hay celular libre por ADB, busca 1 semilla rápida en LIVE (false = HTTP siempre aislado) |
 | `http_cel_semillas_max_lives` | `35` | Tope de LIVEs a revisar al buscar semilla rápida en el celular |
+| `http_min_usuarios_por_liga` | `99` | Mínimo de usuarios únicos por liga en HTTP antes de pedir otra semilla rápida al celular (HTTP e híbrido guardan siempre todos los disponibles: 99, 198, 297...) |
 
 Bajar los topes o subir las pausas hace el uso más discreto. Subirlos permite buscar más grupos, pero hace más peticiones.
 

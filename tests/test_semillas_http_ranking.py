@@ -47,6 +47,7 @@ class TestSemillas(unittest.TestCase):
         self.assertIn("visto", row)
         known = http_liga.load_known()
         self.assertEqual(known.get("creador_x"), "C2")
+        self.assertTrue((self.http / "conocidos.json").exists())
 
     def test_visible_name_is_not_used_as_username(self):
         ok = semillas.observe("B3", visible="Nombre Visible", fuente="telefono")
@@ -841,8 +842,8 @@ class TestHybridPhoneSeedsAndIsolation(unittest.TestCase):
         # (a) Hibrido automatico cuando falta C5 y el celular esta libre
         extract_calls = []
 
-        def fake_extract_miss_then_hit(wanted, cfg, session, priority_users=None):
-            extract_calls.append((list(wanted), priority_users))
+        def fake_extract_miss_then_hit(wanted, cfg, session, priority_users=None, existing_groups=None):
+            extract_calls.append((list(wanted), priority_users, dict(existing_groups or {})))
             if priority_users:
                 return {"C5": [c5_rows]}, None
             return {}, None
@@ -858,7 +859,7 @@ class TestHybridPhoneSeedsAndIsolation(unittest.TestCase):
              mock.patch.object(main, "_phone_lock", lock_free):
             main._http(["--liga", "C5"])
         self.assertEqual(len(extract_calls), 2)
-        self.assertEqual(extract_calls[1], (["C5"], {"C5": ["host_c5"]}))
+        self.assertEqual(extract_calls[1], (["C5"], {"C5": ["host_c5"]}, {}))
         self.assertEqual(saved, ["C5"])
 
         # (b1) Aislado con --sin-cel: no llama ni a has_connected_device ni a connect
@@ -886,13 +887,132 @@ class TestHybridPhoneSeedsAndIsolation(unittest.TestCase):
              mock.patch.object(main.device, "connect", side_effect=AssertionError("no tocar cel ocupado")):
             main._http(["--liga", "C5"])
 
-        # (d) Si HTTP ya encontro todo, no consulta ADB ni toca el celular
+        # (d) Si HTTP ya encontro >=99 usuarios, no consulta ADB ni toca el celular
+        c5_full = [{"puesto": i, "nombre_visible": f"U{i}", "username": f"c5_user_{i}",
+                    "puntos": "1K", "user_id": str(i), "room_id": ""} for i in range(1, 100)]
         with mock.patch.object(main, "load_config", return_value={**http_liga.DEFAULTS}), \
              mock.patch.object(http_liga, "load_session", return_value="fake_session_token_xxxx"), \
-             mock.patch.object(http_liga, "extract", return_value=({"C5": [c5_rows]}, None)), \
-             mock.patch.object(http_liga, "save_league", return_value=(None, 1)), \
+             mock.patch.object(http_liga, "extract", return_value=({"C5": [c5_full]}, None)), \
+             mock.patch.object(http_liga, "save_league", return_value=(None, 99)), \
              mock.patch.object(main.device, "has_connected_device", side_effect=AssertionError("no hace falta ADB")):
             main._http(["--liga", "C5"])
+
+    def test_extract_reclassifies_moved_users_in_conocidos(self):
+        cfg = {**http_liga.DEFAULTS, "http_max_grupos_por_liga": 1, "http_max_feed": 0,
+               "http_max_ranklist": 5, "http_delay_ranklist_sec": 0, "http_delay_lookup_sec": 0}
+        http_liga.save_known({"host_moved": "C5", "peer_moved": "C5", "stays_c5": "C5"})
+
+        def fake_lookup(self, user):
+            self.lookups += 1
+            if user == "host_moved":
+                return "RC4", "AC4"
+            return None
+
+        def fake_board(self, room_id, anchor_id):
+            self.ranklists += 1
+            return "C4", [
+                {"puesto": 1, "nombre_visible": "H", "username": "host_moved", "puntos": "1", "user_id": "AC4", "room_id": ""},
+                {"puesto": 2, "nombre_visible": "P", "username": "peer_moved", "puntos": "1", "user_id": "AP", "room_id": ""},
+            ]
+
+        with mock.patch.object(http_liga.Client, "lookup", fake_lookup), \
+             mock.patch.object(http_liga.Client, "board", fake_board):
+            http_liga.extract(["C5"], cfg, session="fake_session_token_xxxx")
+        known = http_liga.load_known()
+        self.assertEqual(known.get("host_moved"), "C4")
+        self.assertEqual(known.get("peer_moved"), "C4")
+        self.assertEqual(known.get("stays_c5"), "C5")
+        raw = json.loads((self.http / "conocidos.json").read_text(encoding="utf-8"))
+        self.assertNotIn("host_moved", raw["ligas"].get("C5", []))
+        self.assertNotIn("peer_moved", raw["ligas"].get("C5", []))
+
+    def test_extract_prunes_user_without_league_and_prevents_resurrection(self):
+        cfg = {**http_liga.DEFAULTS, "http_max_grupos_por_liga": 1, "http_max_feed": 0,
+               "http_max_ranklist": 5, "http_delay_ranklist_sec": 0, "http_delay_lookup_sec": 0}
+        # Archivo viejo que contiene al usuario descartado
+        old_txt = self.root / "output" / "ranking_C5_2026-12-01_1200.txt"
+        old_txt.write_text("ex_liga\n", encoding="utf-8")
+        http_liga.save_known({"ex_liga": "C5"})
+
+        def fake_get(url, cookie=None):
+            if "api-live/user/room" in url:
+                return {"statusCode": 0, "data": {"user": {"status": 2, "roomId": "R1", "id": "A1"}}}
+            # status_code=0 valido pero owner_rank sin liga A1-D5
+            return {"status_code": 0, "data": {"rank_view": {"owner_rank": {}, "ranks": []}}}
+
+        with mock.patch.object(http_liga, "_get", fake_get):
+            http_liga.extract(["C5"], cfg, session="fake_session_token_xxxx")
+        self.assertNotIn("ex_liga", http_liga.load_known())
+        raw = json.loads((self.http / "conocidos.json").read_text(encoding="utf-8"))
+        self.assertIn("ex_liga", raw.get("descartados", []))
+
+        # Si mas tarde vuelve a aparecer en una liga valida, se reactiva y sale de descartados
+        http_liga.update_known_users("B2", ["ex_liga"])
+        self.assertEqual(http_liga.load_known().get("ex_liga"), "B2")
+        raw2 = json.loads((self.http / "conocidos.json").read_text(encoding="utf-8"))
+        self.assertNotIn("ex_liga", raw2.get("descartados", []))
+
+    def test_extract_prunes_deleted_user_on_lookup_10202_but_not_on_network_error(self):
+        cfg = {**http_liga.DEFAULTS, "http_max_grupos_por_liga": 1, "http_max_feed": 0,
+               "http_max_ranklist": 5, "http_delay_ranklist_sec": 0, "http_delay_lookup_sec": 0}
+        http_liga.save_known({"borrada": "C5", "red_caida": "C5"})
+
+        def fake_get(url, cookie=None):
+            if "borrada" in url:
+                return {"statusCode": 10202, "data": {"user": {}}}
+            raise OSError("timeout")
+
+        with mock.patch.object(http_liga, "_get", fake_get):
+            http_liga.extract(["C5"], cfg, session="fake_session_token_xxxx")
+        known = http_liga.load_known()
+        self.assertNotIn("borrada", known)
+        self.assertEqual(known.get("red_caida"), "C5")
+
+    def test_http_hybrid_completes_99_or_more_when_first_pass_is_partial(self):
+        import contextlib
+        import main
+
+        group1 = [{"puesto": i, "nombre_visible": f"G1_{i}", "username": f"g1_u{i}",
+                   "puntos": "1K", "user_id": f"1{i}", "room_id": ""} for i in range(1, 41)]
+        group2 = [{"puesto": i, "nombre_visible": f"G2_{i}", "username": f"g2_u{i}",
+                   "puntos": "2K", "user_id": f"2{i}", "room_id": ""} for i in range(1, 100)]
+        saved_counts = {}
+        seen_existing = []
+
+        @contextlib.contextmanager
+        def lock_free():
+            yield True
+
+        class FakeSD:
+            def __init__(self, d, max_wait):
+                self.d = d
+
+            def ensure_tiktok(self):
+                pass
+
+        def fake_extract(wanted, cfg, session, priority_users=None, existing_groups=None):
+            if priority_users:
+                seen_existing.append(http_liga.unique_user_count((existing_groups or {}).get("C5")))
+                return {"C5": [group1, group2]}, None
+            return {"C5": [group1]}, None
+
+        def fake_save_league(lg, group_list, stamp):
+            n = http_liga.unique_user_count(group_list)
+            saved_counts[lg] = n
+            return None, n
+
+        with mock.patch.object(main, "load_config", return_value={**http_liga.DEFAULTS}), \
+             mock.patch.object(http_liga, "load_session", return_value="fake_session_token_xxxx"), \
+             mock.patch.object(http_liga, "extract", side_effect=fake_extract), \
+             mock.patch.object(http_liga, "save_league", side_effect=fake_save_league), \
+             mock.patch.object(main.device, "has_connected_device", return_value=True), \
+             mock.patch.object(main.device, "connect", return_value=object()), \
+             mock.patch.object(main, "SafeDevice", FakeSD), \
+             mock.patch.object(main.ranking, "collect_seeds", return_value={"C5": ["g2_u1"]}), \
+             mock.patch.object(main, "_phone_lock", lock_free):
+            main._http(["--liga", "C5"])
+        self.assertEqual(seen_existing, [40])
+        self.assertEqual(saved_counts.get("C5"), 139)
 
 
 if __name__ == "__main__":
