@@ -3,11 +3,12 @@
 Como funciona:
 - Cada LIVE muestra el ranking de la liga de su anfitrion, pero cada liga esta partida en
   GRUPOS de ~100 creadores: un LIVE solo muestra el grupo de su anfitrion.
-- Por eso se parte de creadores conocidos (output/http/conocidos.json y los txt/tsv que ya
-  hay en output/). Se ve quien esta en LIVE (consulta publica, sin sesion) y a ese LIVE se le
-  pide su ranking de liga (necesita la sesion de TikTok). Cada ranking trae 99 usuarios con
-  su @, que se agregan a conocidos para la proxima vez.
-- Se junta lo de todos los grupos encontrados de cada liga en un solo Excel + txt.
+- Semillas: output/http/conocidos.json, txt/tsv previos, y observados.jsonl del modo telefono.
+- Si no hay semillas, intenta el feed LIVE (webcast/feed) con la sesion. Ese feed no esta
+  verificado en vivo en este cambio: si falla, sigue con semillas y conocidos.
+- Quien esta en LIVE: consulta publica por username, o room_id ya visto en un ranking
+  anterior (encadena sin lookup). A cada sala se le pide el ranking de liga (sesion).
+- Cada ranking trae ~99 @ y se agregan a conocidos. Se juntan grupos por liga en Excel + txt.
 
 La sesion (cookie "sessionid") se lee de la variable TIKTOK_SESSIONID o de sesion.txt
 (ignorado por git). Nunca se imprime ni se guarda en logs.
@@ -48,8 +49,10 @@ DEFAULTS = {
     "http_max_ranklist": 25,       # rankings de liga pedidos por corrida (con sesion)
     "http_max_lookups": 200,       # consultas publicas "esta en LIVE?" por corrida
     "http_max_grupos_por_liga": 5,
-    "http_delay_lookup_sec": 1.0,  # pausa entre consultas publicas (+- 50 %)
-    "http_delay_ranklist_sec": 5.0,  # pausa entre rankings (+- 40 %)
+    "http_max_feed": 3,             # paginas del feed LIVE al arrancar sin semillas
+    "http_delay_lookup_sec": 0.8,  # pausa entre consultas publicas (+- 50 %)
+    "http_delay_ranklist_sec": 4.0,  # pausa entre rankings (+- 40 %)
+    "http_delay_feed_sec": 3.0,    # pausa entre paginas del feed (+- 40 %)
 }
 
 
@@ -136,7 +139,9 @@ class Client:
         self.cfg = {**DEFAULTS, **{k: v for k, v in cfg.items() if k.startswith("http_")}}
         self.lookups = 0
         self.ranklists = 0
+        self.feeds = 0
         self._last_rank = 0.0
+        self._feed_max_time = 0
 
     def lookup(self, user):
         """(room_id, anchor_id) si el usuario esta en LIVE ahora; si no, None. Sin sesion."""
@@ -177,6 +182,37 @@ class Client:
             return None, []
         return parse(d)
 
+    def feed_lives(self):
+        """Pagina del feed de LIVE recomendados (webcast/feed). Sin semillas previas.
+
+        Devuelve lista de dicts {room_id, anchor_id, username}. Necesita sesion.
+        Pocas paginas y con pausa (http_max_feed / http_delay_feed_sec).
+        """
+        if self.feeds >= self.cfg["http_max_feed"]:
+            raise CapReached("feed")
+        self.feeds += 1
+        _pause(self.cfg["http_delay_feed_sec"], 0.4)
+        params = {**FULL, "channel": "tiktok_web", "channel_id": "86",
+                  "device_platform": "web", "max_time": str(self._feed_max_time or 0)}
+        q = urllib.parse.urlencode(params)
+        try:
+            d = _get("https://webcast.tiktok.com/webcast/feed/?" + q, self.cookie)
+        except Exception as e:
+            print(f"  Feed LIVE no disponible ({e})")
+            return []
+        code = d.get("status_code")
+        if code == 20003:
+            raise SessionExpired()
+        if code not in (None, 0):
+            print(f"  Feed LIVE respondio status_code={code}")
+        extra = d.get("extra") or {}
+        if extra.get("max_time"):
+            try:
+                self._feed_max_time = int(extra["max_time"])
+            except (TypeError, ValueError):
+                pass
+        return parse_feed(d)
+
 
 def parse(d):
     """-> (liga, filas[{puesto, nombre_visible, username, puntos, user_id, room_id}])"""
@@ -195,21 +231,70 @@ def parse(d):
     return liga, rows
 
 
+def parse_feed(d):
+    """Extrae salas del JSON del feed webcast. -> [{room_id, anchor_id, username}]"""
+    items = d.get("data")
+    if isinstance(items, dict):
+        items = items.get("data") or items.get("list") or []
+    if not isinstance(items, list):
+        items = []
+    out, seen = [], set()
+    for it in items:
+        room = it.get("data") if isinstance(it.get("data"), dict) else it
+        if not isinstance(room, dict):
+            continue
+        # A veces el room viene anidado otra vez.
+        if "owner" not in room and isinstance(room.get("data"), dict):
+            room = room["data"]
+        rid = str(room.get("id_str") or room.get("id") or room.get("room_id") or "")
+        owner = room.get("owner") or room.get("owner_info") or {}
+        if not isinstance(owner, dict):
+            owner = {}
+        anchor = str(owner.get("id_str") or owner.get("id") or room.get("owner_user_id") or "")
+        user = (owner.get("display_id") or owner.get("unique_id") or
+                owner.get("uniqueId") or "")
+        user = str(user).lstrip("@")
+        if not rid or rid == "0" or not anchor or anchor == "0":
+            continue
+        if rid in seen:
+            continue
+        seen.add(rid)
+        out.append({"room_id": rid, "anchor_id": anchor, "username": user})
+    return out
+
+
+def lives_in_rows(rows):
+    """Salas en vivo mencionadas en un ranking (room_id_str). Evita lookups publicos."""
+    out, seen = [], set()
+    for r in rows or []:
+        rid = str(r.get("room_id") or "")
+        aid = str(r.get("user_id") or "")
+        if not rid or rid == "0" or not aid or aid == "0" or rid in seen:
+            continue
+        seen.add(rid)
+        out.append({"room_id": rid, "anchor_id": aid,
+                    "username": (r.get("username") or "").lstrip("@")})
+    return out
+
+
 # ---------------- conocidos (semillas) ----------------
 
 def load_known():
-    """{username: liga}. Primero los archivos viejos de output/, despues conocidos.json (manda)."""
+    """{username: liga}. Archivos de output/, observados del telefono, luego conocidos.json."""
     known = {}
     out = ROOT / "output"
     files = []
-    for p in out.glob("ranking_*.txt"):
-        m = re.match(r"ranking_([A-D][1-5])_", p.name)
-        if m:
-            files.append((p.stat().st_mtime, m.group(1), p, "txt"))
-    for p in (out / "respaldo").glob("parcial_*.tsv"):
-        m = re.match(r"parcial_([A-D][1-5])_", p.name)
-        if m:
-            files.append((p.stat().st_mtime, m.group(1), p, "tsv"))
+    if out.exists():
+        for p in out.glob("ranking_*.txt"):
+            m = re.match(r"ranking_([A-D][1-5])_", p.name)
+            if m:
+                files.append((p.stat().st_mtime, m.group(1), p, "txt"))
+        respaldo = out / "respaldo"
+        if respaldo.exists():
+            for p in respaldo.glob("parcial_*.tsv"):
+                m = re.match(r"parcial_([A-D][1-5])_", p.name)
+                if m:
+                    files.append((p.stat().st_mtime, m.group(1), p, "tsv"))
     for _, lg, p, kind in sorted(files):
         try:
             lines = p.read_text(encoding="utf-8").splitlines()
@@ -221,6 +306,13 @@ def load_known():
             u = u.strip().lstrip("@")
             if u:
                 known[u] = lg
+    # Observaciones del modo telefono (historial); conocidos.json manda despues.
+    try:
+        from . import semillas
+        for u, lg in semillas.load_observados().items():
+            known[u] = lg
+    except Exception:
+        pass
     if KNOWN_FILE.exists():
         try:
             data = json.loads(KNOWN_FILE.read_text(encoding="utf-8"))
@@ -252,18 +344,35 @@ def _same_group(a, b):
 
 
 def extract(wanted, cfg, session):
-    """Busca grupos de las ligas pedidas. Devuelve ({liga: [grupo(filas)]}, client)."""
+    """Busca grupos de las ligas pedidas. Devuelve ({liga: [grupo(filas)]}, client).
+
+    Orden de fuentes (perfil bajo: pocas peticiones, con pausas):
+      1. Salas encadenadas cuyo anfitrion ya es conocido de una liga pedida
+      2. Creadores conocidos de las ligas pedidas -> lookup
+      3. Solo despues: salas encadenadas de liga desconocida u otra liga, de una en una
+      4. Feed LIVE de TikTok (webcast/feed) si no hay semillas o se agotaron
+         (webcast/feed no esta verificado en vivo en este cambio)
+    """
     c = Client(session, cfg)
     max_g = int(c.cfg["http_max_grupos_por_liga"])
     known = load_known()
     print(f"Creadores conocidos: {len(known)}  "
-          + ", ".join(f"{lg}:{n}" for lg, n in sorted(_count(known).items())))
+          + (", ".join(f"{lg}:{n}" for lg, n in sorted(_count(known).items())) or "(ninguno)"))
+    if not known:
+        print("Sin semillas previas: voy a descubrir LIVEs por el feed de TikTok.")
     groups = {}          # liga -> [filas]
     seen_users = set()   # usuarios ya vistos en algun ranking de esta corrida
     tried = set()
+    tried_rooms = set()
+    live_queue = []      # [{room_id, anchor_id, username}] salas en vivo por encadenar
 
     def need(lg):
         return lg in wanted and len(groups.get(lg, [])) < max_g
+
+    def enqueue_lives(rows):
+        for item in lives_in_rows(rows):
+            if item["room_id"] not in tried_rooms:
+                live_queue.append(item)
 
     def record(liga, rows, host):
         for r in rows:
@@ -271,17 +380,26 @@ def extract(wanted, cfg, session):
                 known[r["username"]] = liga
                 seen_users.add(r["username"])
         save_known(known)
+        enqueue_lives(rows)
         lst = groups.setdefault(liga, [])
         if any(_same_group(g, rows) for g in lst):
             print(f"  {liga}: es un grupo que ya tenia (anfitrion @{host})")
-            return
+            return False
         lst.append(rows)
         tag = "  <- pedida" if liga in wanted else ""
         top = rows[0]["username"] if rows else "?"
         print(f"  {liga} grupo {len(lst)}: {len(rows)} usuarios, primero @{top} (LIVE de @{host}){tag}")
+        return True
+
+    def pull_board(room_id, anchor_id, host):
+        liga, rows = c.board(room_id, anchor_id)
+        if not liga or not rows:
+            return False
+        record(liga, rows, host or "?")
+        return True
 
     def candidates():
-        """Primero conocidos de las ligas que faltan (no vistos hoy); despues el resto."""
+        """Primero conocidos de las ligas que faltan; despues el resto."""
         prio = [u for u, lg in known.items() if need(lg) and u not in seen_users and u not in tried]
         random.shuffle(prio)
         if prio:
@@ -292,31 +410,120 @@ def extract(wanted, cfg, session):
             return rest, False
         return [], False
 
-    try:
-        while any(need(lg) for lg in wanted):
-            pool, prio = candidates()
-            if not pool:
-                break
-            found = False
-            for u in pool[:40]:
-                if c.ranklists >= c.cfg["http_max_ranklist"]:
-                    raise CapReached("rankings")
-                tried.add(u)
-                r = c.lookup(u)
-                if not r:
-                    continue
-                print(f"En LIVE: @{u} (conocido como {known.get(u, '?')}) -> pido su ranking")
-                liga, rows = c.board(*r)
-                if not liga or not rows:
-                    continue
-                record(liga, rows, u)
+    def _room_known_liga(item):
+        u = (item.get("username") or "").lstrip("@")
+        return known.get(u)
+
+    def drain_live_queue(wanted_only):
+        """Pide ranking de salas ya vistas en vivo.
+
+        wanted_only=True: solo anfitriones ya conocidos de una liga pedida que aun falta.
+        wanted_only=False: como maximo UNA sala de liga desconocida u otra liga, para no
+        gastar el tope de rankings antes de volver a probar las ligas pedidas.
+        """
+        kept = []
+        got = False
+        while live_queue and any(need(lg) for lg in wanted):
+            item = live_queue.pop(0)
+            rid = item["room_id"]
+            if rid in tried_rooms:
+                continue
+            lg = _room_known_liga(item)
+            is_wanted = lg in wanted and need(lg)
+            if wanted_only and not is_wanted:
+                kept.append(item)
+                continue
+            if not wanted_only and is_wanted:
+                kept.append(item)
+                continue
+            if c.ranklists >= c.cfg["http_max_ranklist"]:
+                kept.append(item)
+                kept.extend(live_queue)
+                live_queue[:] = kept
+                raise CapReached("rankings")
+            tried_rooms.add(rid)
+            host = item.get("username") or "?"
+            print(f"En LIVE (encadenado): @{host} room={rid} -> pido su ranking")
+            if pull_board(rid, item["anchor_id"], host):
+                got = True
+            if not wanted_only:
+                kept.extend(live_queue)
+                live_queue[:] = kept
+                # Una sala por vuelta: aunque el ranking falle, se vuelve a mirar
+                # si ya hay conocidos de las ligas pedidas.
+                return True
+        live_queue[:] = kept + live_queue
+        return got
+
+    def try_known_lookups():
+        pool, prio = candidates()
+        if not pool:
+            return "empty", prio
+        found = False
+        for u in pool[:40]:
+            if c.ranklists >= c.cfg["http_max_ranklist"]:
+                raise CapReached("rankings")
+            tried.add(u)
+            r = c.lookup(u)
+            if not r:
+                continue
+            print(f"En LIVE: @{u} (conocido como {known.get(u, '?')}) -> pido su ranking")
+            room_id, anchor_id = r
+            tried_rooms.add(room_id)
+            if pull_board(room_id, anchor_id, u):
                 found = True
                 break
-            if not found and not prio and len(pool) <= 40:
+        if found:
+            return "found", prio
+        if not prio and len(pool) <= 40:
+            return "exhausted", prio
+        return "miss", prio
+
+    def try_feed():
+        if c.feeds >= c.cfg["http_max_feed"]:
+            return False
+        print(f"Descubro LIVEs por el feed (pagina {c.feeds + 1}/{c.cfg['http_max_feed']})...")
+        rooms = c.feed_lives()
+        if not rooms:
+            print("  Feed sin salas utiles.")
+            return False
+        print(f"  Feed: {len(rooms)} salas")
+        for item in rooms:
+            if item["room_id"] not in tried_rooms:
+                live_queue.append(item)
+        return True
+
+    def wanted_lookups_pending():
+        return any(need(lg) and any(known.get(u) == lg and u not in tried and u not in seen_users
+                                    for u in known)
+                   for lg in wanted)
+
+    try:
+        # Arranque en frio: sin conocidos, pedir feed antes del bucle de lookups.
+        if not known:
+            try_feed()
+        while any(need(lg) for lg in wanted):
+            if drain_live_queue(wanted_only=True):
+                continue
+            status, prio = try_known_lookups()
+            if status == "found":
+                continue
+            # Mientras queden conocidos de ligas pedidas sin probar, no gastar rankings
+            # en salas de otras ligas ni desconocidas.
+            if wanted_lookups_pending() and status == "miss":
+                continue
+            if drain_live_queue(wanted_only=False):
+                continue
+            if status == "empty" or status == "exhausted" or not prio:
+                if try_feed():
+                    continue
                 break
+            if prio:
+                continue
+            break
     except CapReached as e:
         print(f"Llegue al tope de {e} de esta corrida (se cambia en config.json).")
-    print(f"Consultas publicas: {c.lookups}  |  rankings pedidos: {c.ranklists}")
+    print(f"Consultas publicas: {c.lookups}  |  rankings: {c.ranklists}  |  feed: {c.feeds}")
     return groups, c
 
 
