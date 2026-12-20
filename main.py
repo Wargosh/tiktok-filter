@@ -8,14 +8,18 @@ Uso:
                             Recorre el ranking (N puestos, por defecto 100) y guarda Excel + txt
                             en output/. Con --liga busca un LIVE de esa liga si el abierto es de otra.
 
-  python main.py http --liga C1,C2,C3
+  python main.py http --liga C1,C2,C3 [--sin-cel | --cel]
                             Modo HTTP (sin celular): pide el ranking de liga a TikTok por internet
-                            con tu sesion y junta varios grupos de cada liga. Ver sam/http_liga.py.
+                            con tu sesion y junta varios grupos de cada liga. Si falta alguna liga y
+                            hay un celular libre conectado por ADB, busca 1 semilla rapida en LIVE y
+                            vuelve a HTTP (desactivable con --sin-cel). Ver sam/http_liga.py.
 
 Todos los toques pasan por sam/guard.py: si TikTok no esta al frente (llamada, otra app,
 notificacion encima) el script espera y vuelve a TikTok antes de seguir.
 """
+import contextlib
 import os
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -62,6 +66,41 @@ def _no_quickedit():
 _LOCK = None
 
 
+@contextlib.contextmanager
+def _phone_lock():
+    """Intenta tomar logs/.run.lock sin bloquear; cede True si quedo reservado, False si esta ocupado."""
+    path = Path(__file__).parent / "logs" / ".run.lock"
+    path.parent.mkdir(exist_ok=True)
+    f = open(path, "a+")
+    locked = False
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError:
+            locked = False
+        yield locked
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        f.close()
+
+
 def _single_instance():
     """Candado del sistema: solo una extraccion a la vez. Se libera solo si el proceso
     termina o se cae, asi que una ventana colgada que ya se cerro no bloquea nada."""
@@ -85,7 +124,8 @@ def _single_instance():
 def _setup_log(name):
     logs = Path(__file__).parent / "logs"
     logs.mkdir(exist_ok=True)
-    path = logs / f"{datetime.now():%Y-%m-%d_%H%M}_{name}.log"
+    safe = re.sub(r"[^A-Za-z0-9_.,-]+", "_", name).strip("_") or "run"
+    path = logs / f"{datetime.now():%Y-%m-%d_%H%M}_{safe}.log"
     sys.stdout = _Tee(sys.stdout, path)
     sys.stderr = _Tee(sys.stderr, path)
     print(f"Log: {path}")
@@ -140,11 +180,16 @@ from sam.config import load_config
 
 
 def _http(args):
-    """main.py http --liga C1,C2: modo HTTP, no usa el celular ni adb."""
+    """main.py http --liga C1,C2 [--sin-cel | --cel]: modo HTTP con apoyo opcional de semillas del cel."""
     import time
     from sam import http_liga
     from sam.ligas import normalize
-    text = args[args.index("--liga") + 1] if "--liga" in args and args.index("--liga") + 1 < len(args) else " ".join(args)
+    no_phone = "--sin-cel" in args
+    force_phone = "--cel" in args
+    clean_args = [a for a in args if a not in ("--sin-cel", "--cel")]
+    text = (clean_args[clean_args.index("--liga") + 1]
+            if "--liga" in clean_args and clean_args.index("--liga") + 1 < len(clean_args)
+            else " ".join(clean_args))
     wanted, bad = normalize(text)
     if bad:
         print(f"Ignoro ligas no validas: {', '.join(bad)} (validas: A1-A3, B1-B5, C1-C5, D1-D5)")
@@ -156,6 +201,7 @@ def _http(args):
     t0 = time.time()
     print(f"Inicio: {datetime.now():%Y-%m-%d %H:%M:%S}  modo HTTP  ligas: {','.join(wanted)}")
     groups = None
+    session = ""
     for _ in range(3):
         session = http_liga.load_session()
         if not session and interactive:
@@ -174,6 +220,39 @@ def _http(args):
                 return
     if groups is None:
         return
+    missing = [lg for lg in wanted if not groups.get(lg)]
+    allow_phone = (not no_phone) and (force_phone or cfg.get("http_usar_cel_semillas", True))
+    if missing and allow_phone:
+        if not device.has_connected_device(cfg.get("device_serial")):
+            if force_phone:
+                print("[aviso] Se paso --cel pero no hay ningun celular conectado por ADB.")
+        else:
+            seeds = {}
+            with _phone_lock() as locked:
+                if not locked:
+                    print("[aviso] El celular esta ocupado en otra extraccion; continuo solo en modo HTTP.")
+                else:
+                    print(f"\nFaltan {', '.join(missing)} y hay celular conectado: busco 1 semilla rapida en TikTok...")
+                    try:
+                        d = device.connect(cfg.get("device_serial"))
+                        sd = SafeDevice(d, cfg.get("max_wait_outside_sec", 900))
+                        sd.ensure_tiktok()
+                        seeds = ranking.collect_seeds(sd, cfg, missing, per_league=1)
+                    except Exception as e:
+                        print(f"[aviso] No pude sacar semillas con el celular ({type(e).__name__}: {e}); sigo con lo ya obtenido.")
+            seeded = [lg for lg in missing if seeds.get(lg)]
+            if seeded:
+                resumen = ", ".join(f"{lg} (@{seeds[lg][0]})" for lg in seeded)
+                print(f"Semillas conseguidas desde el celular: {resumen}. Reintento HTTP...")
+                try:
+                    extra_groups, _ = http_liga.extract(seeded, cfg, session, priority_users=seeds)
+                    http_liga.merge_groups(groups, extra_groups)
+                except http_liga.SessionExpired:
+                    print("\nLa sesion de TikTok caduco antes del reintento HTTP. Hay que pegarla de nuevo.")
+                    http_liga.forget_session()
+                    os.environ.pop("TIKTOK_SESSIONID", None)
+            elif seeds == {} and force_phone:
+                print(f"El celular no encontro LIVE de las ligas faltantes: {', '.join(missing)}.")
     stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
     print("\n===== Resumen =====")
     missing = []
@@ -202,6 +281,21 @@ def main():
     except Exception:
         pass
     if cmd == "run":
+        raw_args = sys.argv[2:]
+        if "--liga" in raw_args:
+            li = raw_args.index("--liga")
+            if li + 1 >= len(raw_args) or not raw_args[li + 1].strip() or raw_args[li + 1].startswith("-"):
+                print("Falta el valor para --liga. Ejemplo: python main.py run --liga D5")
+                return
+            rem_args = raw_args[:li] + raw_args[li + 2:]
+        else:
+            rem_args = raw_args
+        if rem_args:
+            try:
+                int(rem_args[0])
+            except ValueError:
+                print(f"Cantidad no valida: {rem_args[0]!r}. Usa un numero entero, ej: python main.py run 100")
+                return
         _no_quickedit()
         if not _single_instance():
             print("Ya hay otra extraccion corriendo con este celular. Cierra esa ventana")
@@ -233,10 +327,14 @@ def main():
         _http(sys.argv[2:])
         return
     cfg = load_config()
+    if cmd == "check":
+        try:
+            device.connect(cfg.get("device_serial"))
+        except Exception as e:
+            print(f"[aviso] No se pudo conectar con el celular por ADB ({type(e).__name__}: {e}). Si vas a usar extraer_http.bat no hace falta.")
+        return
     d = device.connect(cfg.get("device_serial"))
 
-    if cmd == "check":
-        return
     if cmd == "inspect":
         device.dump_screen(d, sys.argv[2] if len(sys.argv) > 2 else "inspect")
         return

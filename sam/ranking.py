@@ -31,12 +31,14 @@ FOLLOWERS_RE = re.compile(r"(followers|seguidores)", re.I)
 
 # Coordenadas calibradas en un Redmi 1080x2400; se escalan al tamano real de la pantalla.
 SCREEN_W, SCREEN_H = 1080, 2400
+_SCREEN_SET = False
 
 
 def _set_screen(d):
-    global SCREEN_W, SCREEN_H
+    global SCREEN_W, SCREEN_H, _SCREEN_SET
     try:
         SCREEN_W, SCREEN_H = d.window_size()
+        _SCREEN_SET = True
     except Exception:
         pass
 
@@ -166,6 +168,8 @@ LEAGUE_RE = re.compile(r"(?:League|Liga)\s*([A-Z]\d)", re.I)
 
 def current_league(d=None, root=None):
     """Devuelve la liga de la pestana del ranking abierto (ej. 'D5') o None."""
+    if d is not None and not _SCREEN_SET:
+        _set_screen(d)
     root = root if root is not None else _tree(d)
     for n in root.iter("node"):
         m = LEAGUE_RE.search(n.attrib.get("text", ""))
@@ -174,14 +178,14 @@ def current_league(d=None, root=None):
     return None
 
 
-def _close_sheet(d):
+def _close_sheet(d, root=None):
     """Cierra la hoja del ranking tocando el video encima de la hoja y esperando a que
     termine la animacion. 'atras' solo como ultimo recurso y solo si la hoja sigue
     visible de forma estable (si no, 'atras' saca del LIVE)."""
     def _gone(wait):
         return _poll(lambda: _ranking_list(_tree(d)) is None, timeout=wait, interval=0.2)
 
-    lst = _ranking_list(_tree(d))
+    lst = _ranking_list(root if root is not None else _tree(d))
     if lst is None:
         return True
     top = _bounds(lst)[1]
@@ -259,6 +263,9 @@ def _host_visible_and_at(root):
     if root is None:
         return visible, None
     for n in root.iter("node"):
+        pkg = n.attrib.get("package", "")
+        if pkg and pkg != "com.zhiliaoapp.musically":
+            continue
         y1 = _bounds(n)[1]
         x1 = _bounds(n)[0]
         if y1 >= _y(400) or x1 > SCREEN_W // 2:
@@ -296,14 +303,48 @@ def _record_seen_league(root, liga):
         print(f"  [semilla] no pude guardar ({e})")
 
 
-def _host_sig(d):
+def _host_sig(d, root=None):
     """Firma del LIVE actual: textos de la cabecera (anfitrion) arriba de y=280."""
-    try:
-        root = _tree(d)
-    except Exception:
-        return None
+    if root is None:
+        try:
+            root = _tree(d)
+        except Exception:
+            return None
     host = _find(root, lambda n: _rid(n) == "user_name" and _bounds(n)[1] < _y(280))
     return host.attrib.get("text", "").strip() or None if host is not None else None
+
+
+_DRAWER_UP_RE = re.compile(r"^(up|arriba|collapse|contraer)$", re.I)
+
+
+def _collapse_live_drawer(d, root=None):
+    """Si TikTok abrio el cajon superior 'Discover / Hangout' que tapa el LIVE,
+    lo colapsa tocando el boton 'Up' (o deslizando arriba) para no salir con 'back'."""
+    root = root if root is not None else _tree(d)
+    if _host_sig(d, root=root) is not None or _ranking_list(root) is not None:
+        return False
+    handle = _find(
+        root,
+        lambda n: _DRAWER_UP_RE.match((n.attrib.get("content-desc") or "").strip())
+        and SCREEN_W * 0.35 < _center(n)[0] < SCREEN_W * 0.65
+        and _y(350) < _center(n)[1] < _y(900),
+    )
+    if handle is not None:
+        print("  [live] colapso el cajon superior (Discover/Following) para ver el LIVE")
+        d.click(*_center(handle))
+        _poll(lambda: _host_sig(d) is not None or _ranking_entrance(_tree(d)) is not None, timeout=1.8, interval=0.25)
+        return True
+    has_drawer = _find(
+        root,
+        lambda n: _rid(n) == "tv_empty_desc"
+        or (n.attrib.get("text", "").strip() in ("Discover", "Hangout", "Descubrir") and _bounds(n)[1] < _y(260)),
+    )
+    if has_drawer is not None:
+        print("  [live] deslizo hacia arriba el cajon superior para ver el LIVE")
+        d.swipe(_x(540), _y(620), _x(540), _y(180), duration=0.25)
+        _poll(lambda: _host_sig(d) is not None or _ranking_entrance(_tree(d)) is not None, timeout=1.8, interval=0.25)
+        return True
+    return False
 
 
 def _targets(target):
@@ -328,6 +369,10 @@ def find_league(d, target, max_lives=80):
             return False
         root = _tree(d)
         observed = False
+        closed_sheet = False
+        if _ranking_list(root) is None and _host_sig(d, root=root) is None:
+            if _collapse_live_drawer(d, root=root):
+                root = _tree(d)
         if _ranking_list(root) is not None:
             lg = current_league(root=root)
             print(f"  LIVE {i+1}: liga {lg}")
@@ -336,8 +381,9 @@ def find_league(d, target, max_lives=80):
                 return lg
             # Cerrar la hoja. La semilla se lee del arbol del LIVE ya cerrado
             # (ese dump lo hace la busqueda de todos modos; no hay toque extra).
-            if not _close_sheet(d):
+            if not _close_sheet(d, root=root):
                 continue
+            closed_sheet = True
             root = _tree(d)
             if lg:
                 _record_seen_league(root, lg)
@@ -367,11 +413,14 @@ def find_league(d, target, max_lives=80):
         if ent is None:
             print(f"  LIVE {i+1}: sin liga visible")
         # siguiente LIVE (nunca deslizar con una hoja abierta: moveria la lista)
-        if _ranking_list(_tree(d)) is not None and not _close_sheet(d):
-            continue
-        if not ensure_in_live(d):
+        if _ranking_list(root) is not None:
+            if not _close_sheet(d, root=root):
+                continue
+            closed_sheet = True
+            root = _tree(d)
+        if closed_sheet and not ensure_in_live(d):
             return False
-        before = _host_sig(d)
+        before = _host_sig(d, root=root)
         if before is None:
             # dentro de un LIVE pero sin cabecera visible: hay un panel encima
             print("  [aviso] hay un panel encima del LIVE; lo cierro con 'atras'")
@@ -392,16 +441,36 @@ def find_league(d, target, max_lives=80):
     return None
 
 
-def select_league_tab(d):
-    """En la hoja de ranking, toca la pestana 'League ...' si existe."""
-    root = _tree(d)
+def select_league_tab(d, root=None):
+    """En la hoja de ranking, toca la pestana 'League ...' si existe y no esta activa."""
+    root = root if root is not None else _tree(d)
     tab = _find(root, lambda n: n.attrib.get("text", "").strip().startswith(("League", "Liga"))
                 and _y(900) < _bounds(n)[1] < _y(1300))
-    if tab is not None:
-        d.click(*_center(tab))
-        _poll(lambda: current_league(d) is not None, timeout=1.0, interval=0.2)
+    if tab is None:
+        return False
+    if tab.attrib.get("selected") == "true":
         return True
-    return False
+    before_names = [r["nombre_visible"] for r in _rows(root)[0][:3]]
+    had_lg = current_league(root=root) is not None
+    d.click(*_center(tab))
+    sleep(0.35, jitter=False)
+
+    def _tab_ready():
+        r2 = _tree(d)
+        t2 = _find(r2, lambda n: n.attrib.get("text", "").strip().startswith(("League", "Liga"))
+                   and _y(900) < _bounds(n)[1] < _y(1300))
+        if t2 is not None and t2.attrib.get("selected") == "true":
+            return True
+        if not had_lg and current_league(root=r2) is not None:
+            return True
+        if before_names:
+            after_names = [r["nombre_visible"] for r in _rows(r2)[0][:3]]
+            if after_names and after_names != before_names:
+                return True
+        return False
+
+    _poll(_tab_ready, timeout=0.75, interval=0.2)
+    return True
 
 
 def reopen_ranking(d):
@@ -620,3 +689,97 @@ def _scrape(d, cfg, league, results):
 
     if stale_scrolls >= 3:
         print("No aparecen filas nuevas: fin de la lista.")
+
+
+def collect_seeds(d, cfg, targets, per_league=1, max_lives=None):
+    """Modo hibrido rapido: busca en el celular 1 (o `per_league`) @username reales EN LIVE
+    para las ligas indicadas y los guarda en output/http/ (observados + conocidos), sin extraer
+    los 100 puestos. Devuelve {liga: [usernames]}."""
+    _set_screen(d)
+    pending = sorted(_targets(targets))
+    if not pending:
+        return {}
+    per_league = max(1, int(per_league))
+    max_lives = int(max_lives if max_lives is not None else cfg.get("http_cel_semillas_max_lives", 35))
+    found = {}
+
+    def _save_seed(lg, u):
+        clean = (u or "").strip().lstrip("@")
+        if not clean:
+            return False
+        bucket = found.setdefault(lg, [])
+        if clean in bucket:
+            return False
+        try:
+            from . import semillas
+            semillas.observe(lg, username=clean, fuente="telefono_semilla")
+        except Exception as e:
+            print(f"  [semilla-cel] no pude guardar @{clean} ({e})")
+        bucket.append(clean)
+        print(f"  [semilla-cel] {lg}: @{clean}")
+        return True
+
+    def _read_rows_fallback(lg, need_n):
+        if not reopen_ranking(d):
+            return
+        select_league_tab(d)
+        rows, lb = _rows(_tree(d))
+        if lb is None or not rows:
+            return
+        limit = max(3, need_n + 2)
+        for r in rows[:limit]:
+            if len(found.get(lg, [])) >= need_n:
+                break
+            d.click(*r["tap"])
+            sleep(min(0.25, float(cfg.get("tap_delay_sec", 0.25))), jitter=False)
+            state, root2 = _wait_state(d, timeout=4.0)
+            username = None
+            if state == "card":
+                username = _card_username(root2)
+                d.press("back")
+                sleep(min(0.15, float(cfg.get("back_delay_sec", 0.15))), jitter=False)
+                _wait_card_closed(d)
+            elif state == "live":
+                username = _username_from_live(d, root2)
+            if username:
+                _save_seed(lg, username)
+            if state != "card":
+                reopen_ranking(d)
+
+    try:
+        while pending:
+            cur = None
+            try:
+                cur = current_league(d)
+            except Exception:
+                cur = None
+            if cur in pending:
+                lg = cur
+            else:
+                lg = find_league(d, pending, max_lives=max_lives)
+            if not lg or lg not in pending:
+                break
+
+            # Prioridad 1: anfitrion del LIVE actual (garantizado EN LIVE ahora mismo).
+            _close_sheet(d)
+            root = _tree(d)
+            _, host_at = _host_visible_and_at(root)
+            if not host_at:
+                host_at = _username_from_live(d, root)
+            if host_at:
+                _save_seed(lg, host_at)
+
+            # Prioridad 2: respaldo en filas visibles de la hoja si aun falta semilla.
+            if len(found.get(lg, [])) < per_league:
+                _read_rows_fallback(lg, per_league)
+
+            pending.remove(lg)
+            if pending:
+                _close_sheet(d)
+                before = _host_sig(d)
+                d.swipe(_x(540), _y(1700), _x(540), _y(500), duration=0.3)
+                _wait_new_live(d, before)
+    except NotInTikTok as e:
+        print(f"  [semilla-cel] detenido ({e}); uso lo ya recogido.")
+
+    return {lg: us for lg, us in found.items() if us}

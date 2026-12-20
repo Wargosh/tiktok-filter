@@ -22,7 +22,7 @@ if not defined PY ( python -c "import sys" >nul 2>nul && set "PY=python" )
 if defined PY goto conpython
 REM Sin Python: descargo uno portable dentro del proyecto (carpeta python\)
 echo No hay Python instalado. Descargo Python portable en la carpeta python\ ...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $v='3.13.9'; Invoke-WebRequest \"https://www.python.org/ftp/python/$v/python-$v-embed-amd64.zip\" -OutFile py.zip; Expand-Archive py.zip -DestinationPath python -Force; Remove-Item py.zip; $p=Get-ChildItem python -Filter 'python*._pth' | Select -First 1; $l=(Get-Content $p.FullName) -replace '^#\s*import site','import site'; $l+='Lib\site-packages'; $l+='..'; Set-Content $p.FullName $l; Invoke-WebRequest https://bootstrap.pypa.io/get-pip.py -OutFile get-pip.py"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $v='3.13.9'; Invoke-WebRequest \"https://www.python.org/ftp/python/$v/python-$v-embed-amd64.zip\" -OutFile py.zip; Expand-Archive py.zip -DestinationPath python -Force; Remove-Item py.zip; $p=Get-ChildItem python -Filter 'python*._pth' | Select -First 1; $l=(Get-Content $p.FullName) -replace '^#\s*import site','import site'; $l+='Lib\site-packages'; $l+='..'; Set-Content $p.FullName $l -Encoding ASCII; Invoke-WebRequest https://bootstrap.pypa.io/get-pip.py -OutFile get-pip.py"
 if not exist "python\python.exe" ( echo [X] No pude descargar Python. Revisa internet o usa el paquete tiktok-filter-portable.zip & pause & exit /b 1 )
 "python\python.exe" get-pip.py --no-warn-script-location || ( echo [X] Fallo instalar pip & pause & exit /b 1 )
 del get-pip.py
@@ -65,5 +65,6 @@ set "PY=.venv\Scripts\python.exe"
 if exist "python\python.exe" set "PY=python\python.exe"
 "%PY%" main.py check
 echo.
-echo Para extraer:  extraer.bat --liga C5,C4,C3,D1
+echo Para extraer con celular:  extraer.bat --liga C5,C4,C3,D1
+echo Para extraer sin celular:  extraer_http.bat --liga C1,C2,C3
 pause

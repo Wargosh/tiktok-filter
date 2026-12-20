@@ -1,11 +1,10 @@
 from datetime import datetime
 
-from openpyxl import Workbook
-
 from .config import ROOT
 
 
 def save(results, league="liga"):
+    from openpyxl import Workbook
     out = ROOT / "output"
     out.mkdir(exist_ok=True)
     stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
@@ -20,6 +19,15 @@ def save(results, league="liga"):
         ws.append([league, r["puesto"], r["nombre_visible"], r["username"], r.get("puntos", "")])
     wb.save(xlsx)
 
-    txt.write_text("\n".join(r["username"] for r in results if r["username"]), encoding="utf-8")
+    usernames = [r["username"] for r in results if r["username"]]
+    txt.write_text("\n".join(usernames), encoding="utf-8")
+    lg = (league or "").split("_")[0].strip().upper()
+    try:
+        from .ligas import VALID
+        if lg in VALID and usernames:
+            from . import http_liga
+            http_liga.update_known_users(lg, usernames)
+    except Exception:
+        pass
     print(f"Guardado: {xlsx} y {txt}")
     return xlsx

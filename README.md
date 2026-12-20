@@ -1,4 +1,4 @@
-﻿# tiktok-filter — Extractor del ranking de ligas de TikTok LIVE (proyecto SAM)
+# tiktok-filter — Extractor del ranking de ligas de TikTok LIVE (proyecto SAM)
 
 Saca los **@username reales** de los usuarios del ranking diario de una liga de TikTok LIVE
 (por ejemplo "League D5", unos 100 puestos) y los guarda en Excel y `.txt`.
@@ -57,6 +57,14 @@ python main.py check            # "Conectado: <serial> ... pantalla 1080x2400"
 
 La primera vez, `uiautomator2` instala sola una app auxiliar en el celular.
 
+**Paquete portable (Windows, offline):** el archivo `portable/tiktok-filter-portable.zip` ya trae Python 3.14 embeddable, librerías, `docs/` y ADB listos: basta descomprimirlo en cualquier carpeta y abrir `extraer.bat` o `extraer_http.bat` (no necesita internet para instalar). Para regenerarlo en Windows tras cambios de código:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File empaquetar.ps1
+```
+
+Esto actualiza `dist\tiktok-filter-portable.zip` y copia la versión nueva en `portable\tiktok-filter-portable.zip`.
+
 ## 4. Uso
 
 **Lo más fácil:** doble clic en `extraer.bat`. Te pregunta las ligas: escríbelas separadas solo por comas, sin espacios (por ejemplo `C5,C4,C3`). Si alguien escribe minúsculas, espacios u otros separadores (`c5; c4 d1`), se corrige solo a `C5,C4,D1`; lo que no sea una liga válida (A1-A3, B1-B5, C1-C5, D1-D5) se vuelve a pedir. Enter vacío usa el ranking que ya esté abierto en el cel. Cada liga se guarda en su propio txt y Excel en `output`, y al final se abre esa carpeta.
@@ -79,9 +87,13 @@ La primera vez, `uiautomator2` instala sola una app auxiliar en el celular.
 | `python main.py run 20` | Solo los primeros 20 (sirve para pruebas) |
 | `python main.py run --liga D5` | Si la liga abierta no es la D5, va pasando de LIVE en LIVE hasta encontrar uno de la D5 y saca ese ranking |
 | `python main.py run 100 --liga C3` | Combinación de las dos opciones |
+| `python main.py http --liga C1,C2 [--sin-cel \| --cel]` | Modo HTTP: pide el ranking de ligas por internet y junta varios grupos (`--sin-cel` fuerza modo aislado sin tocar ADB; `--cel` habilita apoyo de semilla rápida aunque `http_usar_cel_semillas` sea `false`) |
+| `python main.py rescatar [log]` | Recupera a Excel y `.txt` lo extraído en un log (por defecto el último) |
 | `python main.py inspect nombre` | Guarda una captura y la jerarquía de la UI en `dumps/` (para depurar o calibrar) |
 
 En Windows conviene poner `$env:PYTHONIOENCODING="utf-8"` antes, para que los emojis se vean en la consola.
+
+**Pruebas unitarias:** `python3 -m unittest discover -s tests -v` ejecuta las pruebas simuladas sin necesidad de celular, `uiautomator2` ni `openpyxl`.
 
 **Ventana de seguimiento:** cada vez que corre `main.py run` (aunque se lance sin el .bat, p. ej. desde el Programador de tareas) se abre sola una ventana *tiktok-filter - seguimiento* (`seguir.ps1`) que muestra el log en vivo y salta al log de cada corrida nueva. Si ya hay una abierta no se abre otra.
 
@@ -98,6 +110,7 @@ En `output/`:
 - `ranking_<LIGA>_<AAAA-MM-DD_HHMM>.txt` con un username por línea.
 
 Si un puesto no se pudo leer, queda con el username vacío y se guarda una captura `dumps/sin_username_<puesto>.*`.
+Cada vez que se guarda una liga válida, los `@username` extraídos también se sincronizan automáticamente en `output/http/conocidos.json` para acelerar futuras corridas del modo HTTP.
 
 ### 4.4 Modo HTTP (sin celular) — `extraer_http.bat`
 
@@ -105,28 +118,40 @@ Además del modo con celular existe un modo que pide el ranking de la liga **dir
 
 Puede arrancar **sin datos previos**: si no hay `conocidos.json` ni salidas antiguas, intenta el feed LIVE de TikTok (`webcast/feed`). Ese feed **no está verificado en vivo** en este cambio. El modo teléfono, mientras busca una liga, anota liga y anfitrión **sin toques extra**: el `@` solo se guarda si ya estaba en pantalla; si no, queda el nombre visible aparte y no se usa como semilla HTTP.
 
-El modo con celular (`extraer.bat`) **sigue funcionando igual**.
+Los modos **aislados** siguen funcionando igual:
+- **Solo celular:** `extraer.bat` (`main.py run ...`), independiente de HTTP y de `sesion.txt`.
+- **Solo HTTP:** `extraer_http.bat` o `python main.py http --liga C1,C2,C3 --sin-cel` (o `"http_usar_cel_semillas": false` en `config.json`), sin tocar el celular ni ADB.
+- **Apoyo híbrido automático:** si en `main.py http` falta alguna liga y hay un celular Android libre conectado por ADB (respeta el candado `logs/.run.lock` para no interferir con una extracción aislada en curso), busca solo 1 semilla `@username` en LIVE por liga faltante y retoma HTTP al instante para bajar el ranking completo. La cookie `sessionid` no se puede extraer de un Android sin root.
 
 Guía completa (sesión, grupos, conocidos, feed, resultados, configuración y problemas): **[docs/MODO_HTTP.md](docs/MODO_HTTP.md)**.
 
 ## 5. Cómo funciona por dentro
 
 ```
-main.py             CLI (check / liga / inspect / run)
-sam/config.py       carga config.json (o config.example.json)
-sam/device.py       conexión uiautomator2 + dump_screen (png + xml)
-sam/ranking.py      toda la lógica de navegación y lectura
-sam/export.py       guarda Excel y txt
+main.py             CLI (check / liga / inspect / run / http / rescatar)
+sam/config.py       carga config.example.json y lo combina con config.json
+sam/device.py       conexión uiautomator2 (+ PATH portable de ADB) + dump_screen (png + xml)
+sam/guard.py        protección contra llamadas, notificaciones y otras apps
+sam/ligas.py        validación y normalización de nombres de liga (A1-D5)
+sam/ranking.py      navegación y lectura del ranking con celular
+sam/respaldo.py     respaldo incremental por usuario y recuperación desde logs
+sam/semillas.py     observaciones del teléfono (observados.jsonl) y semillas para HTTP
+sam/http_liga.py    modo HTTP sin celular (feed, consultas, ranking, grupos, conocidos)
+sam/export.py       guarda Excel y txt (y sincroniza conocidos.json)
+docs/MODO_HTTP.md   guía completa y referencia técnica del modo HTTP
 ```
 
 Flujo de `ranking.scrape()`:
 
 1. **Liga.** Si se pasó `--liga` y la abierta es otra, se llama a `find_league()`:
-   - lee la pastilla `tv_ranking_entrance_text`. Si dice "League XX" y no es la buscada, anota liga y anfitrión (sin toques) y pasa al siguiente LIVE;
+   - si TikTok abre el cajón superior `Discover / Hangout` tapando la cabecera del LIVE, `_collapse_live_drawer()` toca el botón `Up` (o desliza hacia arriba) para revelarlo sin salir del LIVE con `back`;
+   - lee la pastilla `tv_ranking_entrance_text`. Si dice "League XX" y no es la buscada, anota liga y anfitrión (sin toques y filtrando notificaciones de otras apps) y pasa al siguiente LIVE;
    - si solo dice "Daily No. X", abre la hoja (sondea hasta que aparezca la lista, sin espera fija larga), toca "League" y lee la liga;
    - si no coincide, cierra la hoja, anota lo visible y pasa al siguiente LIVE. Prueba hasta `max_lives_search` LIVEs.
    - Para entrar a un LIVE o esperar animaciones se **sondea** la pantalla (activity / lista) en lugar de dormir 5 s fijos.
-2. `select_league_tab()` y `scroll_to_top()` para empezar en el puesto 1.
+2. `select_league_tab()` (omite el toque si la pestaña ya está seleccionada y espera el cambio real de pestaña/lista) y `scroll_to_top()` para empezar en el puesto 1.
+   - En el modo híbrido HTTP, `collect_seeds()` reutiliza `find_league()` para leer solo 1 `@username` real en LIVE por liga faltante (anfitrión primero, filas visibles como respaldo) sin recorrer los 100 puestos.
+   - En `sam/device.py`, `connect()` antepone automáticamente `tools/platform-tools` al `PATH` (útil si se lanza `python\python.exe main.py run` directo desde el Programador de tareas) y aplica respaldo con `adb push` para `u2.apk` si `adbutils` falla en la primera conexión.
 3. Lee las filas visibles del `RecyclerView` scrollable que contiene nodos `user_name`:
    el puesto es el número a la izquierda (x < 150), el nombre es `user_name` y los puntos son el texto a la derecha (x > 850).
 4. Por cada fila nueva toca el centro de la fila y espera a reconocer la pantalla (`_wait_state`):
@@ -164,6 +189,8 @@ Por eso el script solo usa ids estables y textos:
 | `http_delay_lookup_sec` | `0.8` | Modo HTTP: pausa entre consultas públicas (varía ±50 %) |
 | `http_delay_ranklist_sec` | `4.0` | Modo HTTP: pausa entre rankings (varía ±40 %) |
 | `http_delay_feed_sec` | `3.0` | Modo HTTP: pausa entre páginas del feed (varía ±40 %) |
+| `http_usar_cel_semillas` | `true` | Modo HTTP: si faltan ligas y hay celular libre por ADB, busca 1 semilla rápida en LIVE (`false` = solo HTTP aislado) |
+| `http_cel_semillas_max_lives` | `35` | Modo HTTP híbrido: tope de LIVEs a revisar al buscar semilla rápida en el celular |
 
 ### Protección contra llamadas y notificaciones (`sam/guard.py`)
 Todos los toques, swipes y "atrás" pasan por `SafeDevice`. Si TikTok acaba de comprobarse, el "atrás" de la misma fila no repite la consulta, y el chequeo de notificaciones se reutiliza unos segundos. Antes de actuar:
@@ -189,6 +216,9 @@ Una corrida de 100 tarda unos 8 minutos. Para que sea menos notorio, se recomien
 | Usernames repetidos | Se detecta como lectura de la tarjeta anterior y se reintenta el puesto (hasta 3 veces) |
 | Termina con 99 filas | El ranking de liga muestra hasta el puesto 99; es normal |
 | Emojis como `..` en la consola | Es solo la consola. En el Excel salen bien. Usar `PYTHONIOENCODING=utf-8` |
+| Aviso *"Updates to our Terms"* encima del LIVE | Diálogo legal de TikTok; acéptalo o ciérralo en el celular antes de correr la extracción |
+| Cajón *"Discover / Hangout"* tapa el LIVE | `_collapse_live_drawer()` lo colapsa automáticamente tocando `Up` (o deslizando hacia arriba) sin salir del LIVE |
+| `AdbError: FAIL` en la primera conexión de `uiautomator2` | `sam/device.py` reintenta automáticamente subiendo `u2.apk` con `adb push` directo; si sigue fallando, ejecuta `main.py check` para ver el detalle completo |
 
 ## 8. Pendiente / ideas
 - [x] Corrida completa de 100 con usuarios en LIVE y búsqueda `--liga D5` (2026-11-12: 100 filas, 0 sin username, ~12 min)
@@ -196,3 +226,5 @@ Una corrida de 100 tarda unos 8 minutos. Para que sea menos notorio, se recomien
 - [ ] Programar la ejecución cada 3-4 horas (Programador de tareas de Windows)
 - [ ] Guardar un historial (cada corrida en una hoja nueva o en una base de datos) y quitar duplicados entre corridas
 - [x] Lista de creadores de referencia por liga (`output/http/conocidos.json`, modo HTTP)
+- [x] Apoyo híbrido de semillas rápidas desde celular conectado preservando ambos modos aislados (`collect_seeds` + candado `logs/.run.lock`)
+- [ ] Verificar `webcast/feed` en vivo con una sesión real (`sesion.txt`)

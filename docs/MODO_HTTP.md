@@ -15,8 +15,7 @@ Además puede encontrar **varios grupos** de la misma liga en una sola corrida (
 | Grupos de la liga | El grupo que se ve en el LIVE abierto | Varios grupos por liga (hasta un tope configurable) |
 | Estado | Sigue funcionando igual que siempre | Nuevo |
 
-Los dos modos se mantienen. Si el modo HTTP no encuentra una liga, o si la sesión de TikTok no sirve,
-el modo celular sigue siendo la alternativa.
+Los dos modos se mantienen **aislados**. Además, si el modo HTTP no encuentra alguna liga y hay un celular Android libre conectado por ADB, puede pedirle automáticamente 1 semilla rápida en LIVE y continuar por internet (ver §5). Si la sesión de TikTok no sirve, el modo celular sigue siendo la alternativa.
 
 ### 2. Cómo se usa
 
@@ -34,6 +33,8 @@ Desde una consola también se puede lanzar con:
 
 ```powershell
 python main.py http --liga C1,C2,C3
+python main.py http --liga C1,C2,C3 --sin-cel   # fuerza solo HTTP (aislado, sin ADB)
+python main.py http --liga C1,C2,C3 --cel       # habilita apoyo del cel aunque este en false en config.json
 ```
 
 Si lanzas ese comando sin `--liga` y sin ligas, solo te dice cómo usarlo (en `extraer_http.bat` sí se pregunta la liga).
@@ -55,6 +56,7 @@ cookie **`sessionid`** de tu cuenta de TikTok.
 - `sesion.txt` está en `.gitignore`: no se sube a GitHub ni se incluye en el paquete portable.
 - También se puede usar la variable de entorno `TIKTOK_SESSIONID`, que tiene prioridad sobre `sesion.txt`.
 - El programa nunca imprime la sesión.
+- **No se puede leer la sesión desde el celular Android sin root:** Android aísla los datos privados de TikTok (`/data/data/com.zhiliaoapp.musically`) y ADB no tiene permiso para leer esa cookie. Por eso se pega una sola vez desde Chrome.
 
 **Si caduca:** TikTok responde que el usuario no ha iniciado sesión. El programa avisa
 *"La sesión de TikTok caducó o no es válida. Hay que pegarla de nuevo."*, borra `sesion.txt`
@@ -88,7 +90,7 @@ Conclusión: para tener **más usuarios de cada liga** hay que juntar varios gru
 
 El modo HTTP no navega la UI como el celular. Usa **semillas** y, si hace falta, el **feed LIVE**:
 
-1. **`output/http/conocidos.json`**: usuarios por liga vistos en rankings HTTP, o cuyo `@` ya estaba visible en el teléfono.
+1. **`output/http/conocidos.json`**: usuarios por liga vistos en rankings HTTP, extraídos por el modo teléfono (`sam/export.py`), obtenidos en búsqueda rápida híbrida (`collect_seeds`), o cuyo `@` ya estaba visible en pantalla.
 2. **`output/http/observados.jsonl`**: historial del modo teléfono mientras busca otra liga (liga + momento). Si en la cabecera del LIVE ya se veía el `@`, también va el username. Si solo se veía el nombre visible, se guarda ese nombre en el campo `visible` y **no** se usa como `@` ni como semilla HTTP.
 3. Archivos viejos `output/ranking_*.txt` y `output/respaldo/parcial_*.tsv` (`conocidos.json` manda si hay diferencia).
 
@@ -96,14 +98,24 @@ El teléfono **no toca** al anfitrión ni espera la tarjeta solo para guardar la
 
 En cada corrida (en este orden, con pausas entre peticiones):
 1. Si hay salas encadenadas cuyo anfitrión ya es conocido de una liga **pedida**, pide su ranking sin consulta pública.
-2. Elige creadores conocidos de las ligas que faltan y mira cuáles están en LIVE (consulta pública).
-3. Solo cuando ya no quedan conocidos de las ligas pedidas por probar, clasifica de una en una las salas encadenadas de liga desconocida u otra liga. Así el tope `http_max_ranklist` no se gasta antes en ligas que no pediste.
-4. Si no hay semillas, o se agotaron, pide páginas del **feed LIVE** (`webcast/feed`, con sesión). **Este endpoint no se pudo verificar en vivo** en el entorno donde se hizo el cambio (no había sesión real). Si TikTok no lo acepta, el modo sigue con semillas y conocidos.
+2. Prueba primero (sin barajar) las semillas recién vistas en LIVE (`priority_users`, cuando vienen del apoyo híbrido con el celular), y luego elige creadores conocidos de las ligas que faltan para mirar cuáles están en LIVE (consulta pública).
+3. Solo cuando ya no quedan conocidos de las ligas pedidas por probar, clasifica de una en una las salas encadenadas: primero las de **liga desconocida** (p. ej. recién venidas del feed) y luego las de otra liga conocida. Así el tope `http_max_ranklist` no se gasta antes en ligas que no pediste.
+4. Si no hay semillas, o se agotaron, pide páginas del **feed LIVE** (`webcast/feed`, con sesión). **Este endpoint no se pudo verificar en vivo** (no había sesión real). Si falla o devuelve 0 salas en la página 1, se marca como no disponible en esa corrida para no repetir peticiones inútiles y sigue con semillas y conocidos.
 5. Cada ranking dice la liga (`owner_rank`) y trae ~99 usuarios; todos pasan a `conocidos.json`.
 6. Un grupo nuevo de una liga pedida se guarda si comparte menos de la mitad de usuarios con los ya tenidos.
 7. Termina al juntar `http_max_grupos_por_liga` grupos por liga pedida, al llegar a un tope, o al no quedar fuentes.
 
 En una máquina limpia el arranque depende del feed. Correr antes el modo teléfono ayuda solo si en algún LIVE el `@` del anfitrión ya era visible, o si luego se extrajo el ranking (esos `@` sí quedan en `output/`).
+
+#### Apoyo híbrido opcional con celular conectado (sin romper los modos aislados)
+Los dos modos siguen funcionando **aislados**:
+- **Solo celular** (`extraer.bat` / `main.py run ...`): no usa sesión HTTP ni cambia su flujo.
+- **Solo HTTP** (`extraer_http.bat` / `main.py http --liga C5 --sin-cel`, o `"http_usar_cel_semillas": false` en `config.json`): nunca toca el celular ni necesita ADB/`uiautomator2`.
+- **Híbrido automático** (`main.py http --liga C5`, por defecto si `"http_usar_cel_semillas": true`): si después de la pasada HTTP falta alguna liga pedida **y** hay un celular Android libre conectado por ADB (se respeta el candado `logs/.run.lock`: si el celular está ocupado en una extracción aislada, HTTP no lo toca), el programa usa el teléfono solo para buscar **1 semilla `@username` real en LIVE** por cada liga faltante (~15–30 s), libera el candado y relanza HTTP dando prioridad a esa semilla para bajar los ~99 usuarios y encadenar grupos.
+  - `--sin-cel`: desactiva el apoyo del celular en esa corrida.
+  - `--cel`: mantiene el apoyo activo aunque `http_usar_cel_semillas` esté en `false` en `config.json`.
+
+**Validación en vivo (20-dic-2026):** en un Redmi Note 12 Pro (`2209116AG`, sin `sesion.txt`), `collect_seeds()` colapsó el cajón superior *Discover/Hangout*, registró pasivamente `B3` y `C1` en `observados.jsonl` (solo nombre visible), encontró `C5` en el LIVE 15, guardó `@tuchanz58005` en `conocidos.json` y el lookup público HTTP (`api-live/user/room/`) confirmó que estaba en LIVE con `room_id` y `anchor_id` válidos.
 
 ### 6. Resultados
 
@@ -143,6 +155,8 @@ Si una clave no está en `config.json`, se usa este valor por defecto:
 | `http_delay_lookup_sec` | `0.8` | Pausa entre consultas públicas, con variación de ±50 % |
 | `http_delay_ranklist_sec` | `4.0` | Pausa entre rankings, con variación de ±40 % |
 | `http_delay_feed_sec` | `3.0` | Pausa entre páginas del feed, con variación de ±40 % |
+| `http_usar_cel_semillas` | `true` | Si faltan ligas tras HTTP y hay celular libre por ADB, busca 1 semilla rápida en LIVE (false = HTTP siempre aislado) |
+| `http_cel_semillas_max_lives` | `35` | Tope de LIVEs a revisar al buscar semilla rápida en el celular |
 
 Bajar los topes o subir las pausas hace el uso más discreto. Subirlos permite buscar más grupos, pero hace más peticiones.
 
@@ -155,6 +169,7 @@ Bajar los topes o subir las pausas hace el uso más discreto. Subirlos permite b
 | **"Llegue al tope de rankings / consultas de esta corrida"** | Se acabó el tope. Lo ya encontrado se guarda igual. Se puede subir `http_max_ranklist` / `http_max_lookups` en `config.json`. |
 | **"La sesión de TikTok caducó..."** (código `20003`) | Vuelve a copiar el `sessionid` como en §3. |
 | `TikTok respondio 10011 Request params error` | TikTok rechazó los parámetros de la petición. Probablemente TikTok cambió algo (ver §10). Avisa y usa el modo celular mientras tanto. |
+| `[aviso] El celular esta ocupado en otra extraccion; continuo solo en modo HTTP.` | Ya hay una corrida aislada usando el candado `logs/.run.lock`; el modo HTTP no toca el teléfono para no interferir. |
 | `[X] No hay Python` | Ejecuta primero `instalar.bat`. |
 | Sin internet | El modo HTTP no puede funcionar sin internet. |
 
@@ -166,9 +181,12 @@ Bajar los topes o subir las pausas hace el uso más discreto. Subirlos permite b
 
 | Archivo | Qué hace |
 |---|---|
-| `sam/http_liga.py` | Modo HTTP: sesión, feed LIVE, consultas, ranking, conocidos, grupos y guardado |
+| `sam/http_liga.py` | Modo HTTP: sesión, feed LIVE, consultas, ranking, conocidos, grupos, `merge_groups` y guardado |
 | `sam/semillas.py` | Observaciones del teléfono (`observados.jsonl`) y actualización de `conocidos.json` |
-| `main.py` (`_http`) | Comando `python main.py http --liga ...`: valida ligas, gestiona la sesión, llama a `extract` |
+| `sam/ranking.py` | Modo celular y recolector rápido `collect_seeds()` para el apoyo híbrido |
+| `sam/device.py` | `has_connected_device()` (ADB sin importar `uiautomator2`), `PATH` portable y respaldo `adb push` de `u2.apk` |
+| `sam/export.py` | Exportación `.xlsx`/`.txt` del modo celular y sincronización automática hacia `conocidos.json` |
+| `main.py` (`_http`, `_phone_lock`) | Comando `python main.py http --liga ... [--sin-cel \| --cel]`, candado no bloqueante compartido con `run` |
 | `extraer_http.bat` | Lanzador de doble clic: detecta Python, pregunta ligas, abre `output` al final |
 | `config.example.json` | Claves `http_*` con sus valores por defecto |
 
@@ -195,6 +213,7 @@ El modo celular (`extraer.bat`, `main.py run`) sigue disponible; al buscar liga 
    - Sin sesión responde `status_code 20003 "User doesn't login"`.
    - `rank_type=13` respondió `10002 "Rank League PushIM Error"`: no sirve para la liga.
    - **No hizo falta firmar** la petición (X-Bogus, X-Gnarly, msToken) en las pruebas del 8-dic-2026.
+   - `_get()` reutiliza un único contexto SSL cargado con `certifi` (cuando está disponible), y `save_known()` escribe `conocidos.json` de forma atómica (`*.json.tmp` + `os.replace`).
 
 4. **Lectura de la respuesta**
    - Ranking: `data.rank_view.ranks[]`, cada fila con:

@@ -12,5 +12,7 @@
   "http_max_feed": 3,
   "http_delay_lookup_sec": 0.8,
   "http_delay_ranklist_sec": 4.0,
-  "http_delay_feed_sec": 3.0
+  "http_delay_feed_sec": 3.0,
+  "http_usar_cel_semillas": true,
+  "http_cel_semillas_max_lives": 35
 }

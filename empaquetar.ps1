@@ -14,6 +14,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 foreach ($f in "main.py","seguir.ps1","extraer.bat","extraer_http.bat","instalar.bat","config.example.json","requirements.txt","README.md") {
   Copy-Item (Join-Path $root $f) $out
 }
+if (Test-Path (Join-Path $root "docs")) { Copy-Item (Join-Path $root "docs") $out -Recurse }
 Copy-Item (Join-Path $root "sam") $out -Recurse
 Get-ChildItem $out -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
 Copy-Item (Join-Path $root "config.example.json") (Join-Path $out "config.json")
@@ -53,12 +54,17 @@ if ($adb) {
   Expand-Archive $ptz -DestinationPath $tools -Force
 }
 
-# 5) Prueba rapida del Python portable
-& (Join-Path $py "python.exe") -c "import uiautomator2, openpyxl, sam.ranking, sam.http_liga; print('Python portable OK')"
-if ($LASTEXITCODE -ne 0) { throw "El Python portable no pudo importar las librerias" }
+# 5) Prueba rapida del Python portable (-B evita crear __pycache__ dentro del paquete)
+& (Join-Path $py "python.exe") -B -c "import uiautomator2, openpyxl, sam.config, sam.device, sam.export, sam.guard, sam.http_liga, sam.ligas, sam.ranking, sam.respaldo, sam.semillas, main; print('Python portable OK')"
+if ($LASTEXITCODE -ne 0) { throw "El Python portable no pudo importar los modulos" }
+$normTest = (& (Join-Path $py "python.exe") -B -m sam.ligas "c5, c4").Trim()
+if ($LASTEXITCODE -ne 0 -or $normTest -ne "C5,C4") { throw "Fallo prueba de sam.ligas ($normTest)" }
 
-# 6) Zip
+# 6) Zip (y copia actualizada en portable/)
 $z = Join-Path $dist "tiktok-filter-portable.zip"
 if (Test-Path $z) { Remove-Item $z -Force }
 Compress-Archive -Path $out -DestinationPath $z
+$portableDir = Join-Path $root "portable"
+New-Item -ItemType Directory -Force $portableDir | Out-Null
+Copy-Item $z (Join-Path $portableDir "tiktok-filter-portable.zip") -Force
 "{0}  ({1:N1} MB)" -f $z, ((Get-Item $z).Length/1MB)

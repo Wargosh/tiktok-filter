@@ -5,8 +5,13 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def load_config() -> dict:
-    path = ROOT / "config.json"
-    if not path.exists():
-        path = ROOT / "config.example.json"
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
+    base_path = ROOT / "config.example.json"
+    cfg = {}
+    if base_path.exists():
+        with open(base_path, encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    user_path = ROOT / "config.json"
+    if user_path.exists():
+        with open(user_path, encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    return cfg

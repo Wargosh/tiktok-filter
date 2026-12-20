@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from sam import http_liga, semillas, ranking
+from sam import http_liga, semillas, ranking, export, device
 
 
 class TestSemillas(unittest.TestCase):
@@ -262,6 +262,169 @@ class TestExtractSimulated(unittest.TestCase):
         # antes de terminar los lookups de C1.
         self.assertLessEqual(client.ranklists, 2)
 
+    def test_non_prio_pool_over_40_is_not_truncated(self):
+        """Si prio=False y hay >40 conocidos, no corta tras el primer lote de 40."""
+        cfg = {**http_liga.DEFAULTS, "http_max_grupos_por_liga": 1, "http_max_feed": 0,
+               "http_max_ranklist": 5, "http_max_lookups": 80,
+               "http_delay_ranklist_sec": 0, "http_delay_lookup_sec": 0}
+        known = {f"b1_{i:02d}": "B1" for i in range(55)}
+        http_liga.save_known(known)
+        lookups = []
+
+        def fake_lookup(self, user):
+            self.lookups += 1
+            lookups.append(user)
+            if user == "b1_50":
+                return "RC1", "AC1"
+            return None
+
+        make_rows = self._rows
+
+        def fake_board(self, room_id, anchor_id):
+            self.ranklists += 1
+            return "C1", make_rows(["b1_50", "c1_peer"])
+
+        with mock.patch.object(http_liga.Client, "lookup", fake_lookup), \
+             mock.patch.object(http_liga.Client, "board", fake_board), \
+             mock.patch.object(http_liga.random, "shuffle", lambda seq: None):
+            groups, client = http_liga.extract(["C1"], cfg, session="fake_session_token_xxxx")
+        self.assertIn("C1", groups)
+        self.assertIn("b1_50", lookups)
+        self.assertEqual(client.lookups, 51)
+        self.assertEqual(client.ranklists, 1)
+
+    def test_queue_dedup_unknown_priority_and_host_not_repeated(self):
+        """Deduplica live_queue, prioriza sala desconocida sobre otra liga y no repite room_id."""
+        cfg = {**http_liga.DEFAULTS, "http_max_grupos_por_liga": 1, "http_max_feed": 2,
+               "http_max_ranklist": 10, "http_max_lookups": 20,
+               "http_delay_ranklist_sec": 0, "http_delay_lookup_sec": 0,
+               "http_delay_feed_sec": 0}
+        http_liga.save_known({"other_b2": "B2"})
+        board_calls = []
+
+        def fake_lookup(self, user):
+            self.lookups += 1
+            if user == "other_b2":
+                # Devuelve la misma sala que luego se ve en el feed/ranking
+                return "RB2", "AB2"
+            return None
+
+        make_rows = self._rows
+
+        def fake_board(self, room_id, anchor_id):
+            self.ranklists += 1
+            board_calls.append(room_id)
+            if room_id == "RB2":
+                # Host other_b2 fuera del top 99; apunta a sala B2 conocida y sala desconocida
+                return "B2", [
+                    {"puesto": 1, "nombre_visible": "b", "username": "b2_peer", "puntos": "1",
+                     "user_id": "AB2P", "room_id": "RB2_KNOWN"},
+                    {"puesto": 2, "nombre_visible": "b2", "username": "b2_peer", "puntos": "1",
+                     "user_id": "AB2P", "room_id": "RB2_KNOWN"},
+                ]
+            if room_id == "R_UNK":
+                return "C1", make_rows(["mystery_host", "c1_u2"])
+            return "B2", make_rows(["b2_peer", "b2_x"])
+
+        def fake_feed(self):
+            self.feeds += 1
+            # Incluye una sala duplicada y una desconocida
+            return [
+                {"room_id": "RB2_KNOWN", "anchor_id": "AB2P", "username": "b2_peer"},
+                {"room_id": "R_UNK", "anchor_id": "AM", "username": "mystery_host"},
+                {"room_id": "R_UNK", "anchor_id": "AM", "username": "mystery_host"},
+            ]
+
+        with mock.patch.object(http_liga.Client, "lookup", fake_lookup), \
+             mock.patch.object(http_liga.Client, "board", fake_board), \
+             mock.patch.object(http_liga.Client, "feed_lives", fake_feed), \
+             mock.patch.object(http_liga.random, "shuffle", lambda seq: None):
+            groups, _ = http_liga.extract(["C1"], cfg, session="fake_session_token_xxxx")
+        self.assertIn("C1", groups)
+        # No debe repetir ninguna sala
+        self.assertEqual(len(board_calls), len(set(board_calls)))
+        # En conocidos.json el anfitrion fuera del top 99 tambien queda en su liga
+        known = http_liga.load_known()
+        self.assertEqual(known.get("other_b2"), "B2")
+        self.assertEqual(known.get("mystery_host"), "C1")
+
+    def test_unknown_room_preferred_over_other_league_in_queue(self):
+        """En drain_live_queue(False), sala sin liga conocida va antes que sala de otra liga."""
+        cfg = {**http_liga.DEFAULTS, "http_max_grupos_por_liga": 1, "http_max_feed": 1,
+               "http_max_ranklist": 5, "http_delay_ranklist_sec": 0, "http_delay_feed_sec": 0}
+        http_liga.save_known({"b2_host": "B2"})
+        order = []
+
+        def fake_feed(self):
+            self.feeds += 1
+            return [
+                {"room_id": "R_B2", "anchor_id": "AB2", "username": "b2_host"},
+                {"room_id": "R_UNK", "anchor_id": "AU", "username": "unk_host"},
+            ]
+
+        make_rows = self._rows
+
+        def fake_board(self, room_id, anchor_id):
+            self.ranklists += 1
+            order.append(room_id)
+            if room_id == "R_UNK":
+                return "C1", make_rows(["unk_host", "c1_2"])
+            return "B2", make_rows(["b2_host", "b2_2"])
+
+        with mock.patch.object(http_liga.Client, "lookup", lambda *a, **k: None), \
+             mock.patch.object(http_liga.Client, "feed_lives", fake_feed), \
+             mock.patch.object(http_liga.Client, "board", fake_board):
+            groups, _ = http_liga.extract(["C1"], cfg, session="fake_session_token_xxxx")
+        self.assertIn("C1", groups)
+        self.assertEqual(order[0], "R_UNK")
+
+    def test_feed_empty_page_one_does_not_retry_immediately(self):
+        """Si webcast/feed devuelve 0 salas en pagina 1, marca _feed_dead y no reintenta."""
+        cfg = {**http_liga.DEFAULTS, "http_max_grupos_por_liga": 1, "http_max_feed": 3,
+               "http_max_ranklist": 5, "http_delay_feed_sec": 0}
+        calls = {"n": 0}
+
+        def fake_get(url, cookie=None):
+            calls["n"] += 1
+            return {"status_code": 0, "data": []}
+
+        with mock.patch.object(http_liga, "_get", fake_get):
+            groups, client = http_liga.extract(["C1"], cfg, session="fake_session_token_xxxx")
+        self.assertEqual(groups, {})
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(client.feeds, 1)
+        self.assertTrue(client._feed_dead)
+
+    def test_export_save_updates_conocidos(self):
+        """export.save() sincroniza los @ extraidos por el telefono hacia conocidos.json."""
+        class FakeSheet:
+            title = ""
+
+            def append(self, row):
+                pass
+
+        class FakeWB:
+            def __init__(self):
+                self.active = FakeSheet()
+
+            def save(self, path):
+                Path(path).write_bytes(b"fake-xlsx")
+
+        fake_openpyxl = type(sys)("openpyxl")
+        fake_openpyxl.Workbook = FakeWB
+        http_liga.save_known({"migrado": "B3", "queda": "B3"})
+        rows = [
+            {"puesto": "1", "nombre_visible": "M", "username": "migrado", "puntos": "10K"},
+            {"puesto": "2", "nombre_visible": "N", "username": "nuevo_c2", "puntos": "9K"},
+        ]
+        with mock.patch.object(export, "ROOT", self.root), \
+             mock.patch.dict(sys.modules, {"openpyxl": fake_openpyxl}):
+            export.save(rows, "C2")
+        known = http_liga.load_known()
+        self.assertEqual(known.get("migrado"), "C2")
+        self.assertEqual(known.get("nuevo_c2"), "C2")
+        self.assertEqual(known.get("queda"), "B3")
+
 
 class TestSeedReadWithoutTaps(unittest.TestCase):
     def _live_root(self, host_text, extra_at=None):
@@ -305,6 +468,185 @@ class TestSeedReadWithoutTaps(unittest.TestCase):
         self.assertEqual(calls["tree"], 0)
         self.assertEqual(saved[0].get("username"), None)
         self.assertEqual(saved[0].get("visible"), "SoloNombre")
+
+    def test_host_at_ignores_other_app_notification(self):
+        """No captura @usuario proveniente de notificaciones de otra app."""
+        import xml.etree.ElementTree as ET
+        root = ET.Element("hierarchy")
+        ET.SubElement(root, "node", {
+            "resource-id": "com.zhiliaoapp.musically:id/user_name",
+            "text": "HostTikTok",
+            "bounds": "[40,90][420,170]",
+            "package": "com.zhiliaoapp.musically",
+        })
+        ET.SubElement(root, "node", {
+            "text": "@alerta_whatsapp",
+            "bounds": "[40,180][400,240]",
+            "package": "com.whatsapp",
+        })
+        visible, username = ranking._host_visible_and_at(root)
+        self.assertEqual(visible, "HostTikTok")
+        self.assertIsNone(username)
+
+
+class TestRankingTabAndFindLeague(unittest.TestCase):
+    def _sheet_root(self, selected):
+        import xml.etree.ElementTree as ET
+        root = ET.Element("hierarchy")
+        ET.SubElement(root, "node", {
+            "text": "League D5",
+            "selected": "true" if selected else "false",
+            "bounds": "[300,1000][600,1100]",
+            "package": "com.zhiliaoapp.musically",
+        })
+        rv = ET.SubElement(root, "node", {
+            "class": "androidx.recyclerview.widget.RecyclerView",
+            "scrollable": "true",
+            "bounds": "[0,1150][1080,2300]",
+            "package": "com.zhiliaoapp.musically",
+        })
+        row = ET.SubElement(rv, "node", {"bounds": "[0,1200][1080,1350]", "package": "com.zhiliaoapp.musically"})
+        ET.SubElement(row, "node", {"text": "1", "bounds": "[20,1220][80,1300]", "package": "com.zhiliaoapp.musically"})
+        ET.SubElement(row, "node", {"resource-id": "com.zhiliaoapp.musically:id/user_name", "text": "DailyUser" if not selected else "LeagueUser", "bounds": "[200,1220][600,1300]", "package": "com.zhiliaoapp.musically"})
+        return root
+
+    def test_select_league_tab_skips_if_selected_and_waits_if_unselected(self):
+        clicks = []
+        sleeps = []
+
+        class FakeD:
+            def __init__(self):
+                self.step = 0
+
+            def click(self, x, y):
+                clicks.append((x, y))
+
+        d = FakeD()
+        selected_root = self._sheet_root(selected=True)
+        with mock.patch.object(ranking, "sleep", lambda s, jitter=True: sleeps.append(s)):
+            ok = ranking.select_league_tab(d, root=selected_root)
+        self.assertTrue(ok)
+        self.assertEqual(clicks, [])
+
+        trees = [self._sheet_root(selected=False), self._sheet_root(selected=True)]
+        idx = {"i": 0}
+
+        def fake_tree(_d):
+            r = trees[min(idx["i"], len(trees) - 1)]
+            idx["i"] += 1
+            return r
+
+        with mock.patch.object(ranking, "_tree", fake_tree), \
+             mock.patch.object(ranking, "sleep", lambda s, jitter=True: sleeps.append(s)):
+            ok = ranking.select_league_tab(d, root=trees[0])
+        self.assertTrue(ok)
+        self.assertEqual(len(clicks), 1)
+        self.assertTrue(any(s > 0 for s in sleeps))
+
+    def test_find_league_dumps_once_per_skipped_live(self):
+        import xml.etree.ElementTree as ET
+        live_root = ET.Element("hierarchy")
+        ET.SubElement(live_root, "node", {
+            "resource-id": "com.zhiliaoapp.musically:id/user_name",
+            "text": "HostB2",
+            "bounds": "[40,90][400,170]",
+            "package": "com.zhiliaoapp.musically",
+        })
+        ET.SubElement(live_root, "node", {
+            "resource-id": "com.zhiliaoapp.musically:id/tv_ranking_entrance_text",
+            "text": "League B2 No. 5",
+            "bounds": "[40,190][360,260]",
+            "package": "com.zhiliaoapp.musically",
+        })
+        next_root = ET.Element("hierarchy")
+        ET.SubElement(next_root, "node", {
+            "resource-id": "com.zhiliaoapp.musically:id/user_name",
+            "text": "HostOther",
+            "bounds": "[40,90][400,170]",
+            "package": "com.zhiliaoapp.musically",
+        })
+
+        state = {"n": 0, "swiped": False, "pre_swipe_dumps": 0}
+
+        def fake_tree(_d):
+            state["n"] += 1
+            return next_root if state["swiped"] else live_root
+
+        class FakeD:
+            def window_size(self):
+                return (1080, 2400)
+
+            def app_current(self):
+                return {"activity": "com.zhiliaoapp.musically.LivePlayActivity"}
+
+            def swipe(self, *a, **k):
+                state["pre_swipe_dumps"] = state["n"]
+                state["swiped"] = True
+
+            def press(self, *a):
+                pass
+
+        with mock.patch.object(ranking, "_tree", fake_tree), \
+             mock.patch.object(ranking, "_record_seen_league", lambda *a, **k: None), \
+             mock.patch.object(ranking, "_wait_new_live", lambda *a, **k: None), \
+             mock.patch.object(ranking, "sleep", lambda *a, **k: None):
+            res = ranking.find_league(FakeD(), "C1", max_lives=1)
+        self.assertIsNone(res)
+        self.assertEqual(state["pre_swipe_dumps"], 1)
+        self.assertEqual(state["n"], 2)
+
+    def test_collapse_live_drawer_taps_up_button(self):
+        import xml.etree.ElementTree as ET
+        drawer_root = ET.Element("hierarchy")
+        ET.SubElement(drawer_root, "node", {
+            "resource-id": "com.zhiliaoapp.musically:id/tv_empty_desc",
+            "text": "LIVE streams of creators you follow will appear here",
+            "bounds": "[73,345][1007,397]",
+            "package": "com.zhiliaoapp.musically",
+        })
+        ET.SubElement(drawer_root, "node", {
+            "text": "Discover",
+            "bounds": "[320,122][512,185]",
+            "package": "com.zhiliaoapp.musically",
+        })
+        ET.SubElement(drawer_root, "node", {
+            "text": "Hangout",
+            "bounds": "[573,122][754,185]",
+            "package": "com.zhiliaoapp.musically",
+        })
+        ET.SubElement(drawer_root, "node", {
+            "content-desc": "Up",
+            "bounds": "[520,604][559,643]",
+            "package": "com.zhiliaoapp.musically",
+        })
+
+        revealed_root = ET.Element("hierarchy")
+        ET.SubElement(revealed_root, "node", {
+            "resource-id": "com.zhiliaoapp.musically:id/user_name",
+            "text": "HostReal",
+            "bounds": "[40,90][400,170]",
+            "package": "com.zhiliaoapp.musically",
+        })
+
+        clicks = []
+
+        class FakeD:
+            def click(self, x, y):
+                clicks.append((x, y))
+
+            def swipe(self, *a, **k):
+                raise AssertionError("debe tocar Up antes de deslizar")
+
+        with mock.patch.object(ranking, "_tree", return_value=revealed_root), \
+             mock.patch.object(ranking, "sleep", lambda *a, **k: None):
+            ok = ranking._collapse_live_drawer(FakeD(), root=drawer_root)
+        self.assertTrue(ok)
+        self.assertEqual(clicks, [(539, 623)])
+
+        # Si ya se ve el anfitrion, no debe tocar nada
+        clicks.clear()
+        self.assertFalse(ranking._collapse_live_drawer(FakeD(), root=revealed_root))
+        self.assertEqual(clicks, [])
 
 
 class TestPollHelpers(unittest.TestCase):
@@ -357,6 +699,200 @@ class TestCleanSession(unittest.TestCase):
         v = http_liga.clean_session("sessionid=AbCdEfGhIjKlMnOpQrStUvWxYz012345;")
         self.assertTrue(v)
         self.assertNotIn("sessionid=", v)
+
+
+class TestHybridPhoneSeedsAndIsolation(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.http = self.root / "output" / "http"
+        self.http.mkdir(parents=True)
+        self.patches = [
+            mock.patch.object(http_liga, "ROOT", self.root),
+            mock.patch.object(http_liga, "HTTP_DIR", self.http),
+            mock.patch.object(http_liga, "KNOWN_FILE", self.http / "conocidos.json"),
+            mock.patch.object(semillas, "HTTP_DIR", self.http),
+            mock.patch.object(semillas, "OBSERVADOS", self.http / "observados.jsonl"),
+            mock.patch.object(http_liga, "_pause", lambda *a, **k: None),
+            mock.patch.object(time, "sleep", lambda *a, **k: None),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def test_priority_users_checked_first_before_random_known(self):
+        cfg = {**http_liga.DEFAULTS, "http_max_grupos_por_liga": 1, "http_max_feed": 0,
+               "http_max_ranklist": 5, "http_max_lookups": 10,
+               "http_delay_ranklist_sec": 0, "http_delay_lookup_sec": 0}
+        http_liga.save_known({f"old_c5_{i:02d}": "C5" for i in range(50)})
+        lookups = []
+
+        def fake_lookup(self, user):
+            self.lookups += 1
+            lookups.append(user)
+            if user == "live_host_now":
+                return "RC5", "AC5"
+            return None
+
+        def fake_board(self, room_id, anchor_id):
+            self.ranklists += 1
+            return "C5", [{"puesto": 1, "nombre_visible": "H", "username": "live_host_now",
+                           "puntos": "1", "user_id": "AC5", "room_id": ""}]
+
+        with mock.patch.object(http_liga.Client, "lookup", fake_lookup), \
+             mock.patch.object(http_liga.Client, "board", fake_board):
+            groups, client = http_liga.extract(
+                ["C5"], cfg, session="fake_session_token_xxxx",
+                priority_users={"C5": ["live_host_now"]},
+            )
+        self.assertIn("C5", groups)
+        self.assertEqual(lookups[0], "live_host_now")
+        self.assertEqual(client.lookups, 1)
+
+    def test_collect_seeds_reads_host_and_saves_seed(self):
+        import xml.etree.ElementTree as ET
+        root_no_at = ET.Element("hierarchy")
+        ET.SubElement(root_no_at, "node", {
+            "resource-id": "com.zhiliaoapp.musically:id/user_name",
+            "text": "NombreSinArroba",
+            "bounds": "[40,90][400,170]",
+            "package": "com.zhiliaoapp.musically",
+        })
+        root_with_at = ET.Element("hierarchy")
+        ET.SubElement(root_with_at, "node", {
+            "resource-id": "com.zhiliaoapp.musically:id/user_name",
+            "text": "HostC5",
+            "bounds": "[40,90][400,170]",
+            "package": "com.zhiliaoapp.musically",
+        })
+        ET.SubElement(root_with_at, "node", {
+            "text": "@host_visible_c5",
+            "bounds": "[40,180][400,240]",
+            "package": "com.zhiliaoapp.musically",
+        })
+
+        class FakeD:
+            def window_size(self):
+                return (1080, 2400)
+
+        with mock.patch.object(ranking, "current_league", return_value="C5"), \
+             mock.patch.object(ranking, "_close_sheet", return_value=True), \
+             mock.patch.object(ranking, "_tree", return_value=root_no_at), \
+             mock.patch.object(ranking, "_username_from_live", return_value="host_c5"):
+            res = ranking.collect_seeds(FakeD(), {}, ["C5"], per_league=1)
+        self.assertEqual(res, {"C5": ["host_c5"]})
+        self.assertEqual(http_liga.load_known().get("host_c5"), "C5")
+        self.assertEqual(semillas.load_observados().get("host_c5"), "C5")
+
+        with mock.patch.object(ranking, "current_league", return_value="C4"), \
+             mock.patch.object(ranking, "_close_sheet", return_value=True), \
+             mock.patch.object(ranking, "_tree", return_value=root_with_at), \
+             mock.patch.object(ranking, "_username_from_live", side_effect=AssertionError("no debe tocar")):
+            res2 = ranking.collect_seeds(FakeD(), {}, ["C4"], per_league=1)
+        self.assertEqual(res2, {"C4": ["host_visible_c5"]})
+        self.assertEqual(http_liga.load_known().get("host_visible_c5"), "C4")
+
+    def test_has_connected_device_parses_adb_devices(self):
+        def fake_run(stdout):
+            return mock.Mock(returncode=0, stdout=stdout)
+
+        with mock.patch.object(device.subprocess, "run", return_value=fake_run(
+            "List of devices attached\n883699740013\tdevice\n\n"
+        )):
+            self.assertTrue(device.has_connected_device())
+            self.assertTrue(device.has_connected_device("883699740013"))
+            self.assertFalse(device.has_connected_device("otro_serial"))
+
+        with mock.patch.object(device.subprocess, "run", return_value=fake_run(
+            "List of devices attached\n883699740013\tunauthorized\n"
+        )):
+            self.assertFalse(device.has_connected_device())
+
+        with mock.patch.object(device.subprocess, "run", side_effect=FileNotFoundError()):
+            self.assertFalse(device.has_connected_device())
+
+    def test_http_hybrid_uses_phone_seeds_and_preserves_isolated_modes(self):
+        import contextlib
+        import main
+
+        c5_rows = [{"puesto": 1, "nombre_visible": "H", "username": "host_c5",
+                    "puntos": "10K", "user_id": "1", "room_id": ""}]
+        saved = []
+
+        @contextlib.contextmanager
+        def lock_free():
+            yield True
+
+        @contextlib.contextmanager
+        def lock_busy():
+            yield False
+
+        class FakeSD:
+            def __init__(self, d, max_wait):
+                self.d = d
+
+            def ensure_tiktok(self):
+                pass
+
+        # (a) Hibrido automatico cuando falta C5 y el celular esta libre
+        extract_calls = []
+
+        def fake_extract_miss_then_hit(wanted, cfg, session, priority_users=None):
+            extract_calls.append((list(wanted), priority_users))
+            if priority_users:
+                return {"C5": [c5_rows]}, None
+            return {}, None
+
+        with mock.patch.object(main, "load_config", return_value={**http_liga.DEFAULTS}), \
+             mock.patch.object(http_liga, "load_session", return_value="fake_session_token_xxxx"), \
+             mock.patch.object(http_liga, "extract", side_effect=fake_extract_miss_then_hit), \
+             mock.patch.object(http_liga, "save_league", side_effect=lambda lg, gl, st: saved.append(lg) or (None, 1)), \
+             mock.patch.object(main.device, "has_connected_device", return_value=True), \
+             mock.patch.object(main.device, "connect", return_value=object()), \
+             mock.patch.object(main, "SafeDevice", FakeSD), \
+             mock.patch.object(main.ranking, "collect_seeds", return_value={"C5": ["host_c5"]}), \
+             mock.patch.object(main, "_phone_lock", lock_free):
+            main._http(["--liga", "C5"])
+        self.assertEqual(len(extract_calls), 2)
+        self.assertEqual(extract_calls[1], (["C5"], {"C5": ["host_c5"]}))
+        self.assertEqual(saved, ["C5"])
+
+        # (b1) Aislado con --sin-cel: no llama ni a has_connected_device ni a connect
+        with mock.patch.object(main, "load_config", return_value={**http_liga.DEFAULTS}), \
+             mock.patch.object(http_liga, "load_session", return_value="fake_session_token_xxxx"), \
+             mock.patch.object(http_liga, "extract", return_value=({}, None)), \
+             mock.patch.object(main.device, "has_connected_device", side_effect=AssertionError("no ADB")), \
+             mock.patch.object(main.device, "connect", side_effect=AssertionError("no cel")):
+            main._http(["--liga", "C5", "--sin-cel"])
+
+        # (b2) Aislado por config http_usar_cel_semillas=False
+        with mock.patch.object(main, "load_config", return_value={**http_liga.DEFAULTS, "http_usar_cel_semillas": False}), \
+             mock.patch.object(http_liga, "load_session", return_value="fake_session_token_xxxx"), \
+             mock.patch.object(http_liga, "extract", return_value=({}, None)), \
+             mock.patch.object(main.device, "has_connected_device", side_effect=AssertionError("no ADB")), \
+             mock.patch.object(main.device, "connect", side_effect=AssertionError("no cel")):
+            main._http(["--liga", "C5"])
+
+        # (c) Aislado cuando el celular esta ocupado en otra extraccion (candado tomado)
+        with mock.patch.object(main, "load_config", return_value={**http_liga.DEFAULTS}), \
+             mock.patch.object(http_liga, "load_session", return_value="fake_session_token_xxxx"), \
+             mock.patch.object(http_liga, "extract", return_value=({}, None)), \
+             mock.patch.object(main.device, "has_connected_device", return_value=True), \
+             mock.patch.object(main, "_phone_lock", lock_busy), \
+             mock.patch.object(main.device, "connect", side_effect=AssertionError("no tocar cel ocupado")):
+            main._http(["--liga", "C5"])
+
+        # (d) Si HTTP ya encontro todo, no consulta ADB ni toca el celular
+        with mock.patch.object(main, "load_config", return_value={**http_liga.DEFAULTS}), \
+             mock.patch.object(http_liga, "load_session", return_value="fake_session_token_xxxx"), \
+             mock.patch.object(http_liga, "extract", return_value=({"C5": [c5_rows]}, None)), \
+             mock.patch.object(http_liga, "save_league", return_value=(None, 1)), \
+             mock.patch.object(main.device, "has_connected_device", side_effect=AssertionError("no hace falta ADB")):
+            main._http(["--liga", "C5"])
 
 
 if __name__ == "__main__":

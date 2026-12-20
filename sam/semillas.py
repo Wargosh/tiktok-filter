@@ -45,10 +45,7 @@ def observe(liga, username="", visible="", fuente="telefono"):
         return True
     try:
         from . import http_liga
-        known = http_liga.load_known()
-        if known.get(u) != lg:
-            known[u] = lg
-            http_liga.save_known(known)
+        http_liga.update_known_users(lg, [u])
     except Exception:
         pass
     return True
